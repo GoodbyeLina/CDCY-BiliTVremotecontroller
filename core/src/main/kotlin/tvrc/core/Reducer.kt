@@ -24,18 +24,24 @@ object PlaybackReducer {
 
     private fun launchOf(session: Session, index: Int) = Effect.Launch(index, session.target(index))
 
-    private fun restart(nowMs: Long, session: Session): Transition {
+    /**
+     * 开始一个新会话。
+     *
+     * [stopBeforeLaunch] 为 true 时先发 [Effect.StopTv]：用于「已有播放任务时换内容」，
+     * 避免新的 `am start` 落到仍在运行的旧 mpv 上（表现为旧画面暂停、新画面黑屏/卡住）。
+     * 从 Idle 首次起播不停止，避免无谓地 force-stop。
+     */
+    private fun restart(nowMs: Long, session: Session, stopBeforeLaunch: Boolean = false): Transition {
         val starting = Starting(session, 0, 1, nowMs, 0)
-        return Transition(
-            starting,
-            listOf(
-                Effect.CancelTimers,
-                Effect.WakeTv,
-                Effect.Notify(starting),
-                launchOf(session, 0),
-                Effect.Log("info", "开始播放：mode=${session.mode} 共 ${session.items.size} 项，间隔 ${session.effectiveSwitchSeconds}s")
-            )
-        )
+        val effects = buildList {
+            add(Effect.CancelTimers)
+            add(Effect.WakeTv)
+            if (stopBeforeLaunch) add(Effect.StopTv)
+            add(Effect.Notify(starting))
+            add(launchOf(session, 0))
+            add(Effect.Log("info", "开始播放：mode=${session.mode} 共 ${session.items.size} 项，间隔 ${session.effectiveSwitchSeconds}s"))
+        }
+        return Transition(starting, effects)
     }
 
     private fun stopTo(nowMs: Long): Transition {
@@ -143,7 +149,7 @@ object PlaybackReducer {
             }
         }
         is Event.UserStop -> stopTo(event.nowMs)
-        is Event.UserStart -> restart(event.nowMs, event.session)
+        is Event.UserStart -> restart(event.nowMs, event.session, stopBeforeLaunch = true)
         else -> stay(state)
     }
 
@@ -202,7 +208,7 @@ object PlaybackReducer {
         }
 
         is Event.UserStop -> stopTo(event.nowMs)
-        is Event.UserStart -> restart(event.nowMs, event.session)
+        is Event.UserStart -> restart(event.nowMs, event.session, stopBeforeLaunch = true)
         is Event.IdleTimeout -> stay(state)
         else -> stay(state)
     }
@@ -241,7 +247,7 @@ object PlaybackReducer {
             }
         }
         is Event.UserStop -> stopTo(event.nowMs)
-        is Event.UserStart -> restart(event.nowMs, event.session)
+        is Event.UserStart -> restart(event.nowMs, event.session, stopBeforeLaunch = true)
         else -> stay(state)
     }
 

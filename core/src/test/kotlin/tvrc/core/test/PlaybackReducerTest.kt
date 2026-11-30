@@ -69,6 +69,15 @@ class PlaybackReducerTest {
         assertTrue(h.effects.any { it is Effect.Notify })
     }
 
+    // 1b
+    @Test
+    fun startWhilePlaying_stopsOldPlayerBeforeLaunch() {
+        val h = Harness(PlaybackState.Playing(liveSession(), 0, 0L, 1_800_000L))
+        h.send(Event.UserStart(1_000L, liveSession(rooms = listOf("999"))))
+
+        assertEquals(listOf("wake", "stop", "launch:999"), h.commands)
+    }
+
     // 2
     @Test
     fun startWithEmptySession_goesToNoContentError() {

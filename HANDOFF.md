@@ -182,6 +182,7 @@ JSON schema（`--json`）：
 
 | 日期 | 变更 |
 |---|---|
+| 2026-11-30 | APP 升至 alpha.8（versionCode 10）：已有播放任务时切换视频 / 节目单到点 / 监控抢播，状态机在 Launch 前自动下发 StopTv（`am force-stop` 旧 mpv），再启动新目标；从 Idle 首次起播不额外停止。修复“播放中直接切换卡住”与“定时触发黑屏”。core 新增 reducer/engine 各 1 条测试。 |
 | 2026-11-23 | APP 升至 alpha.5（versionCode 7）：批量导入（多链接/分享文案/txt 文档，自动去重）、节目单多选按顺序播放（合集展开为每集）、顺序播放按播放器结束信号自动切集；自检复用运行中的 ADB 连接，避免另开握手误报超时；修复导入框刷新后丢失粘贴内容；`TvStatus` 增加可选 `state`，CORE_API 1→2。 |
 | 2026-11-21 | APP 升至 alpha.4（versionCode 6）：新增持久化结构化诊断事件、App 内诊断对话框、导入失败/播放状态/电视回执/网络异常追踪，并扩充导出诊断包。配置 schema 与 core API 保持 1；详见 docs/dev/2026-11-21-diagnostics.md。 |
 | 2026-11-21 | APP 升至 alpha.3（versionCode 5）：依据 AOSP 修正 ADB 校验和、公钥编码与签名，分离自检连通/安装状态，增加 Android 15/16 屏幕安全区域适配。配置 schema 与 core API 保持 1；详见 docs/dev/2026-11-21-adb-and-phone-layout.md。 |
