@@ -48,18 +48,6 @@ class PlaybackEngineTest {
         assertTrue(f.states.last() is PlaybackState.Playing)
     }
 
-    /** 1b. 播放中再次起播：先 stop 旧播放器，再 launch 新目标。 */
-    @Test
-    fun restartWhilePlayingStopsOldPlayerBeforeLaunch() {
-        val f = Fixture()
-        f.engine.start(session())
-        f.tv.reset()
-
-        f.engine.start(Session(rooms = listOf("z"), switchSeconds = 60L, mode = Mode.LIVE))
-
-        assertEquals(listOf("wake", "stop", "launch:z"), f.tv.commands)
-    }
-
     /** 2. 到点自动换台到下一项。 */
     @Test
     fun switchTimerMovesToNextItem() {

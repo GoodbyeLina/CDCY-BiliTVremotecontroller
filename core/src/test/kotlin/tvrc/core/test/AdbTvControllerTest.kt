@@ -4,13 +4,17 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import tvrc.core.Mode
+import tvrc.core.PlaybackState
+import tvrc.core.Session
 import tvrc.core.adb.AdbKeyStore
 import tvrc.core.adb.AdbTransport
 import tvrc.core.adb.AdbTvController
 import tvrc.core.adb.ShellResult
+import tvrc.core.engine.PlaybackEngine
 import java.nio.file.Files
 
-/** P1-1：逐字断言下发命令、命令顺序、keyevent 85 补发次数与失败回执。 */
+/** 逐字验证目标播放器的停止与启动顺序、失败回执及媒体键隔离。 */
 class AdbTvControllerTest {
 
     private val fake = FakeAdbClient()
@@ -48,10 +52,12 @@ class AdbTvControllerTest {
 
         assertTrue(ack.ok)
         assertEquals(
-            "am start -a android.intent.action.VIEW -d http://192.168.10.241:8100/live/5017134 -n is.xyz.mpv/.MPVActivity",
-            fake.commands.first()
+            listOf(
+                "am force-stop is.xyz.mpv",
+                "am start -a android.intent.action.VIEW -d http://192.168.10.241:8100/live/5017134 -n is.xyz.mpv/.MPVActivity"
+            ),
+            fake.commands
         )
-        assertEquals(1, fake.commands.size, "起播只发目标 Intent，不触碰全局媒体会话")
         assertTrue(ack.detail.contains("no global media keys"))
     }
 
@@ -60,7 +66,7 @@ class AdbTvControllerTest {
         fake.respond({ it.startsWith("pidof ") }) { ok("") }
         controller.launch("http://192.168.10.241:8100/video/BV1xx?part=1&t=2")
 
-        val amStart = fake.commands.first()
+        val amStart = fake.commands.last()
         assertTrue(amStart.contains("BV1xx\\?part=1\\&t=2"), "URL 里的 ? 和 & 必须转义：$amStart")
     }
 
@@ -71,7 +77,7 @@ class AdbTvControllerTest {
 
         assertFalse(ack.ok)
         assertEquals("Activity class does not exist", ack.detail)
-        assertEquals(1, fake.commands.size, "起播失败不应再发补发命令")
+        assertEquals(2, fake.commands.size, "停止与起播之后不应再发补发命令")
         assertEquals(0, fake.commands.count { it == "input keyevent 85" })
     }
 
@@ -92,6 +98,98 @@ class AdbTvControllerTest {
         val ack = controller.stop()
         assertTrue(ack.ok)
         assertEquals(listOf("am force-stop is.xyz.mpv"), fake.commands)
+    }
+
+    @Test
+    fun stopFailurePreventsLaunchAndPreservesDetail() {
+        fake.respond({ it == "am force-stop is.xyz.mpv" }) { fail("timeout stopping mpv") }
+
+        val ack = controller.launch("http://h:8100/live/1")
+
+        assertFalse(ack.ok)
+        assertTrue(ack.detail.contains("停止旧播放器失败"))
+        assertTrue(ack.detail.contains("timeout stopping mpv"))
+        assertEquals(listOf("am force-stop is.xyz.mpv"), fake.commands)
+    }
+
+    @Test
+    fun everyLaunchStopsConfiguredPlayerWithoutRelyingOnPhoneState() {
+        val custom = AdbTvController(transport, "custom.mpv", "custom.mpv/.Player")
+
+        assertTrue(custom.launch("http://h/first").ok)
+        assertTrue(custom.launch("http://h/second").ok)
+
+        assertEquals(
+            listOf(
+                "am force-stop custom.mpv",
+                "am start -a android.intent.action.VIEW -d http://h/first -n custom.mpv/.Player",
+                "am force-stop custom.mpv",
+                "am start -a android.intent.action.VIEW -d http://h/second -n custom.mpv/.Player"
+            ),
+            fake.commands
+        )
+    }
+
+    @Test
+    fun engineRetriesStopBeforeStartingPlayer() {
+        var stops = 0
+        fake.respond({ it == "am force-stop is.xyz.mpv" }) {
+            stops++
+            if (stops == 1) fail("stop timed out") else ok()
+        }
+        val clock = VirtualClock(0)
+        val scheduler = VirtualScheduler(clock)
+        val engine = PlaybackEngine(controller, scheduler, clock)
+
+        engine.start(Session(rooms = listOf("http://h/live/1"), switchSeconds = 60, mode = Mode.LIVE))
+
+        assertTrue(engine.currentState is PlaybackState.Starting)
+        assertFalse(fake.commands.any { it.startsWith("am start ") })
+        scheduler.advanceBy(2_000)
+        assertTrue(engine.currentState is PlaybackState.Playing)
+        assertEquals(
+            listOf(
+                "input keyevent 224", "am force-stop is.xyz.mpv",
+                "input keyevent 224", "am force-stop is.xyz.mpv",
+                "am start -a android.intent.action.VIEW -d http://h/live/1 -n is.xyz.mpv/.MPVActivity"
+            ),
+            fake.commands
+        )
+    }
+
+    @Test
+    fun repeatedStopFailuresExhaustRetriesWithoutLaunching() {
+        fake.respond({ it == "am force-stop is.xyz.mpv" }) { fail("stop timed out") }
+        val clock = VirtualClock(0)
+        val scheduler = VirtualScheduler(clock)
+        val engine = PlaybackEngine(controller, scheduler, clock)
+
+        engine.start(Session(rooms = listOf("http://h/live/1"), switchSeconds = 60, mode = Mode.LIVE))
+        scheduler.advanceBy(6_000)
+
+        assertTrue(engine.currentState is PlaybackState.Error)
+        assertFalse(fake.commands.any { it.startsWith("am start ") })
+        assertEquals(3, fake.commands.count { it == "input keyevent 224" })
+        val commandsAfterFailure = fake.commands.toList()
+        scheduler.advanceBy(60_000)
+        assertEquals(commandsAfterFailure, fake.commands)
+    }
+
+    @Test
+    fun userStopCancelsPendingCleanupRetry() {
+        fake.respond({ it == "am force-stop is.xyz.mpv" }) { fail("stop timed out") }
+        val clock = VirtualClock(0)
+        val scheduler = VirtualScheduler(clock)
+        val engine = PlaybackEngine(controller, scheduler, clock)
+
+        engine.start(Session(rooms = listOf("http://h/live/1"), switchSeconds = 60, mode = Mode.LIVE))
+        engine.stop()
+        val commandsAfterStop = fake.commands.toList()
+        scheduler.advanceBy(60_000)
+
+        assertTrue(engine.currentState is PlaybackState.Idle)
+        assertEquals(commandsAfterStop, fake.commands)
+        assertFalse(fake.commands.any { it.startsWith("am start ") })
     }
 
     @Test
