@@ -1,1 +1,4 @@
-677091A9141A5944042C173FAD229033F834F3F10ED1606884BF167949007A40  TVStationRemote-3.0.0-alpha.4-diagnostics.apk
+677091a9141a5944042c173fad229033f834f3f10ed1606884bf167949007a40  TVStationRemote-3.0.0-alpha.4-diagnostics.apk
+1fd37b9ff0f60943d1f4e1ca0c37b1ed95d6ba3309a8824b5d62fef4880011bc  TVStationRemote-3.0.0-alpha.5-field-fixes.apk
+f6c662b7a3a68c17326f75a074a354a2a2bc6b643b5b4363b4354c7b0f4d7112  TVStationRemote-3.0.0-alpha.6-stability.apk
+01aeea4decad9b774b3516f2643786defd2729e2687b39c46a9fd30109e9d5d7  TVStationRemote-3.0.0-alpha.7.apk
