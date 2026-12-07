@@ -51,6 +51,8 @@ B站视频／直播
 
 当前版本为 **3.0.0-alpha.7**，versionCode **9**，Android 包名为 `tvrc.app`。本次发布使用已有 Debug 签名安装包，支持 Android 8.0 及以上。
 
+本分支源码包含 **alpha.8 候选修复**，通过统一的播放器停止与启动流程处理切换卡住和黑屏，已通过自动化回归，等待电视现场验收。进展见 [PR #3](https://github.com/GoodbyeLina/CDCY-BiliTVremotecontroller/pull/3)。
+
 [下载 alpha.7 APK](https://github.com/GoodbyeLina/CDCY-BiliTVremotecontroller/raw/refs/heads/main/dist/TVStationRemote-3.0.0-alpha.7.apk) · [查看全部安装包](dist/) · [查看 SHA-256 校验文件](dist/SHA256SUMS.txt)
 
 安装包 SHA-256
