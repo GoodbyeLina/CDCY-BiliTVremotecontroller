@@ -505,6 +505,16 @@ class MainActivity : Activity() {
             PlaybackService.playItem(this, item.id)
             toast("正在拉起：" + item.title)
         })
+        if (item.kind == ItemKind.SERIES) {
+            actions.addView(hpad(8))
+            actions.addView(button("选集", false) {
+                val parts = item.playableItems()
+                AlertDialog.Builder(this).setTitle(item.title)
+                    .setItems(parts.map { it.title }.toTypedArray()) { _, index ->
+                        PlaybackService.playPlaylist(this, parts.drop(index).map { it.id })
+                    }.setNegativeButton("取消", null).show()
+            })
+        }
         actions.addView(hpad(8))
         actions.addView(button(if (item.favorite) "取消收藏" else "收藏", false) {
             store.setFavorite(item.id, !item.favorite)
@@ -607,6 +617,7 @@ class MainActivity : Activity() {
         head.addView(hpad(6))
         head.addView(button("新建", true) { addScheduleDialog() })
         content.addView(head)
+        content.addView(continuousPlaybackCard())
         content.addView(vpad(6))
 
         if (store.schedules().isEmpty()) {
@@ -690,11 +701,42 @@ class MainActivity : Activity() {
         return c
     }
 
-    private fun startPlaylistDialog() {
-        pickItemsDialog("顺序播放", "下一步") { chosen ->
+    private fun continuousPlaybackCard(): View {
+        val c = card(12)
+        c.addView(label("连续播放", 14f, T.TEXT, true))
+        c.addView(toggleRow("自动续播未播放完的视频", store.playback.autoResume) { store.playback.autoResume = it })
+        c.addView(label("每 5 秒记录电视返回的进度；再次播放或服务重启时续播。手动停止后需点击播放。", 11f, T.DIM))
+        c.addView(button("指定视频循环播放", true) { startPlaylistDialog(true) })
+        val fallback = store.item(store.playback.fallbackId)
+        c.addView(label("空闲默认播放：" + (fallback?.title ?: "未设置"), 12f, T.TEXT))
+        c.addView(button("选择默认合集 / 账号", false) {
+            val candidates = store.items().filter { it.kind == ItemKind.SERIES }
+            if (candidates.isEmpty()) {
+                toast("先在内容库导入 B站合集链接或账号主页链接")
+            } else {
+                AlertDialog.Builder(this).setTitle("空闲时循环播放")
+                    .setItems((listOf("关闭默认播放") + candidates.map { it.title }).toTypedArray()) { _, index ->
+                        val chosenId = if (index == 0) "" else candidates[index - 1].id
+                        store.playback.fallbackId = chosenId
+                        if (chosenId.isNotBlank()) {
+                            store.playback.stopped = false
+                            Ctl.onExplicitPlay()
+                        }
+                        PlaybackService.ensureRunning(this)
+                        render()
+                    }.show()
+            }
+        })
+        c.addView(label("指定播放与到点节目单优先，播完后进入默认内容循环。账号按导入时的视频列表播放，重新导入可更新。", 11f, T.DIM))
+        return c
+    }
+
+    private fun startPlaylistDialog(repeat: Boolean = false) {
+        val label = if (repeat) "循环播放" else "顺序播放"
+        pickItemsDialog(label, "下一步") { chosen ->
             orderItemsDialog("调整播放顺序", chosen) { ordered ->
-                PlaybackService.playPlaylist(this, ordered.map { it.id }, "manual")
-                toast("已开始顺序播放：" + ordered.size + " 个内容")
+                PlaybackService.playPlaylist(this, ordered.map { it.id }, "manual", repeat)
+                toast("已开始" + label + "：" + ordered.size + " 个内容")
             }
         }
     }
@@ -740,7 +782,7 @@ class MainActivity : Activity() {
                 r.addView(label((index + 1).toString() + ".", 12f, T.DIM))
                 r.addView(hpad(6))
                 val name = label(
-                    item.title + (if (item.kind == ItemKind.SERIES) "（" + item.bvids.size + " 集）" else ""),
+                    item.title + (if (item.kind == ItemKind.SERIES) "（" + item.episodeCount + " 集）" else ""),
                     13f, T.TEXT
                 )
                 name.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -776,7 +818,7 @@ class MainActivity : Activity() {
      * 多选内容库条目；勾选顺序就是播放顺序，合集会在播放服务里自动展开成每一集。
      */
     private fun pickItemsDialog(title: String, positive: String, onPick: (List<LibItem>) -> Unit) {
-        val items = store.items()
+        val items = store.items().flatMap { if (it.kind == ItemKind.SERIES) it.playableItems() else listOf(it) }
         if (items.isEmpty()) {
             toast("先去内容库导入内容")
             return
@@ -785,7 +827,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(8), dp(18), dp(4))
         }
-        box.addView(label("先勾选内容，下一步可调整播放顺序；合集会自动展开为每一集。", 11f, T.DIM))
+        box.addView(label("勾选视频或具体分 P / 剧集，下一步调整播放顺序。", 11f, T.DIM))
         box.addView(vpad(6))
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val picked = LinkedHashSet<String>()
@@ -793,7 +835,7 @@ class MainActivity : Activity() {
         items.forEach { item ->
             val cb = CheckBox(this).apply {
                 text = item.kindLabel + " · " + item.title +
-                    (if (item.kind == ItemKind.SERIES) "（" + item.bvids.size + " 集）" else "")
+                    (if (item.kind == ItemKind.SERIES) "（" + item.episodeCount + " 集）" else "")
                 setTextColor(T.TEXT)
                 textSize = 14f
                 setOnCheckedChangeListener { _, checked ->
@@ -949,10 +991,10 @@ class MainActivity : Activity() {
                     MonitorItem(
                         roomId = source.roomId,
                         title = info?.title?.takeIf { it.isNotBlank() } ?: ("直播间 " + source.roomId),
-                        lastLive = info?.live ?: false
+                        lastLive = false
                     )
                 )
-                runOnUiThread { render(); toast("已加入监控") }
+                runOnUiThread { PlaybackService.ensureRunning(this); render(); toast("已加入监控，开启重点抢播可打断其他内容") }
             }
         })
         content.addView(addRow)
@@ -986,15 +1028,23 @@ class MainActivity : Activity() {
         c.addView(label("房间 " + m.roomId, 11f, T.DIM))
         c.addView(vpad(8))
 
-        c.addView(toggleRow("启用", m.enabled) { v -> store.updateMonitor(m.copy(enabled = v)); render() })
+        fun updateMonitorField(transform: (MonitorItem) -> MonitorItem) {
+            val latest = store.monitors().firstOrNull { it.roomId == m.roomId } ?: return
+            store.updateMonitor(transform(latest))
+        }
+        c.addView(toggleRow("启用", m.enabled) { v ->
+            updateMonitorField { it.copy(enabled = v, lastLive = if (v) false else it.lastLive) }
+            PlaybackService.ensureRunning(this); render()
+        })
         c.addView(toggleRow("重点抢播（会打断当前播放）", m.priority > 0) { v ->
-            store.updateMonitor(m.copy(priority = if (v) 1 else 0)); render()
+            updateMonitorField { it.copy(priority = if (v) 1 else 0, lastLive = if (v) false else it.lastLive) }
+            PlaybackService.ensureRunning(this); render()
         })
         c.addView(toggleRow("允许覆盖手动停止", m.allowOverride) { v ->
-            store.updateMonitor(m.copy(allowOverride = v)); render()
+            updateMonitorField { it.copy(allowOverride = v) }; render()
         })
         c.addView(toggleRow("抢播前先唤醒电视", m.autoWake) { v ->
-            store.updateMonitor(m.copy(autoWake = v)); render()
+            updateMonitorField { it.copy(autoWake = v) }; render()
         })
         c.addView(vpad(6))
         val actions = row()
@@ -1086,6 +1136,18 @@ class MainActivity : Activity() {
         }
         content.addView(t)
 
+        content.addView(section("后台运行权限"))
+        val power = getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
+        val exempt = power.isIgnoringBatteryOptimizations(packageName)
+        content.addView(label(if (exempt) "电池优化豁免已允许" else "电池优化豁免未允许", 13f, T.TEXT))
+        content.addView(label("息屏播放需要持续联网。系统确认后可获得电池优化豁免；后台运行与自启动请在应用设置中允许。", 12f, T.DIM))
+        content.addView(button(if (exempt) "查看电池优化设置" else "申请电池优化豁免", false) {
+            val intent = if (exempt) Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            else Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                android.net.Uri.parse("package:" + packageName))
+            runCatching { startActivity(intent) }.onFailure { openBackgroundSettings() }
+        })
+        content.addView(button("后台运行与自启动设置", false) { openBackgroundSettings() })
         content.addView(section("诊断"))
         val d = card()
         d.addView(label("查看最近的导入、播放、电视反馈与失败原因；导出时包含配置、运行环境和完整事件。", 11f, T.DIM))
@@ -1285,7 +1347,15 @@ class MainActivity : Activity() {
     private fun diagnosticTarget(item: LibItem): String = when (item.kind) {
         ItemKind.LIVE -> "直播 #" + (item.roomId ?: 0) + " · " + item.title
         ItemKind.VIDEO -> "视频 · " + item.title + " · " + (item.bvid ?: "无 BV")
-        ItemKind.SERIES -> "合集 · " + item.title + " · " + item.bvids.size + " 集"
+        ItemKind.SERIES -> "合集 · " + item.title + " · " + item.episodeCount + " 集"
+    }
+
+    private fun openBackgroundSettings() {
+        toast("请允许后台运行、自启动，并将电池策略设为不限制")
+        runCatching {
+            startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                android.net.Uri.parse("package:" + packageName)))
+        }.onFailure { toast("无法打开系统设置，请从手机设置进入本应用的权限页面") }
     }
 
     private fun exportDiag() {
@@ -1300,6 +1370,28 @@ class MainActivity : Activity() {
         sb.append("SDK：").append(Build.VERSION.SDK_INT).append("\n")
         sb.append("本机 IP：").append(LanAddress.localIpv4()).append("\n")
         sb.append("代理端口：").append(Ctl.proxyPort).append("\n")
+        sb.append("构建标识：alpha.11-field-20261210 / base 047c123\n")
+        runCatching {
+            val cm = getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val network = cm.activeNetwork
+            val caps = cm.getNetworkCapabilities(network)
+            sb.append("默认网络：").append(caps).append("\n")
+            sb.append("默认网络路由：").append(cm.getLinkProperties(network)).append("\n")
+            val interfaces = java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())
+            interfaces.filter { it.isUp && !it.isLoopback }.forEach { iface ->
+                val addresses = java.util.Collections.list(iface.inetAddresses)
+                    .filterIsInstance<java.net.Inet4Address>().map { it.hostAddress }
+                sb.append("网卡：").append(iface.name).append(" IPv4=").append(addresses).append("\n")
+            }
+        }.onFailure { sb.append("网络快照失败：").append(it.javaClass.simpleName).append("\n") }
+        val power = getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
+        sb.append("WiFi保活策略：HIGH_PERF；Android 14+ 由系统映射低延迟模式，息屏效果依赖系统策略\n")
+        sb.append("电池优化豁免：").append(power.isIgnoringBatteryOptimizations(packageName)).append("\n")
+        sb.append("交互屏幕：").append(power.isInteractive).append(" / 省电模式：").append(power.isPowerSaveMode).append("\n")
+        sb.append("时区：").append(java.util.TimeZone.getDefault().id).append("\n")
+        sb.append("定时任务：").append(store.schedules()).append("\n")
+        sb.append("开播监控：").append(store.monitors()).append("\n")
+        sb.append("最近任务执行：").append(store.runs()).append("\n")
         sb.append("状态：").append(Ctl.stateText()).append("\n")
         sb.append("媒体传输：").append(Ctl.mediaText.ifBlank { "未知" }).append("\n")
         sb.append("说明：接收/发送字节不等于电视已显示画面；首帧、缓冲、解码状态未知。\n")

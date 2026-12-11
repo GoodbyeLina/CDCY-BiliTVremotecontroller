@@ -93,6 +93,7 @@ class AppGraph(
         resolveLive = { room -> resolveLiveUrl(room) },
         videoIds = { allowedVideos },
         resolveVideo = { bvid -> resolveVideoUrl(bvid) },
+        resolveVideoPart = { bvid, cid -> resolveVideoUrl(bvid, cid) },
         allowDirectUrl = allowDirectUrl,
         onMediaEvent = { event -> runCatching { onMediaEvent(event) } }
     )
@@ -256,17 +257,19 @@ class AppGraph(
         }
     }
 
+    fun invalidateLiveUrl(room: Long) { liveCache.remove(room) }
+
     private fun hostOf(url: String): String =
         runCatching { java.net.URI(url).host ?: "?" }.getOrDefault("?")
 
-    private fun resolveVideoUrl(bvid: String): String? {
+    private fun resolveVideoUrl(bvid: String, cid: Long? = null): String? {
         return try {
-            val url = videoResolver.resolve(bvid)
-            videoCache[bvid] = url
+            val url = videoResolver.resolve(bvid, cid)
+            videoCache[bvid + ":" + cid] = url
             url
         } catch (e: Exception) {
             ringLog.add(LogLevel.WARN, "proxy", "解析点播直链失败 bvid=" + bvid + ": " + e.javaClass.simpleName, clock.nowMs())
-            videoCache[bvid]
+            videoCache[bvid + ":" + cid]
         }
     }
 

@@ -125,8 +125,9 @@ class AdbTransport(
 
     fun stopApp(pkg: String): ShellResult = shell("am force-stop $pkg")
 
-    fun startVideo(url: String, component: String): ShellResult =
-        shell("am start -a android.intent.action.VIEW -d ${escapeForShell(url)} -n $component")
+    fun startVideo(url: String, component: String, positionMs: Long = 0L): ShellResult =
+        shell("am start -a android.intent.action.VIEW -d ${escapeForShell(url)} -n $component" +
+            if (positionMs > 0) " --ei position ${positionMs.coerceAtMost(Int.MAX_VALUE.toLong())}" else "")
 
     /** 存活判定：pidof → ps -A → ps | grep（F-04，Android 8+ ps 只列 shell 用户）。 */
     fun isAlive(pkg: String): Boolean {

@@ -191,3 +191,7 @@ JSON schema（`--json`）：
 | 2026-11-13 | 按二代方案统一代理路由：/live?room= 、/live.flv 别名、/video?bvid= 、/status 与 /api/status；?url= 仅 allowDirectUrl=true 回环自测；MiniHttpServerTest 15 条；测试 162 条全绿 |
 | 2026-11-13 | **装配收口**：新增 core/src/main/kotlin/tvrc/core/AppGraph.kt（配置+代理+adb+状态机+看门狗+环形日志装配根，端口 0 自动回填 Session）与 bili/VideoUrlResolver.kt（view→playurl→durl）；新增 AppGraphTest 5 + VideoUrlResolverTest 3；测试 162→170 |
 | 2026-11-13 | **文档整理（交接前）**：新增根目录 README.md 总入口（现状 / 5 分钟上手 / 文件结构总览 / 文档索引 / 「二代 vs 三代」区分）；修正 §3 模块树为实际代码（补 AppGraph / AdbTvController / WbiSigner / VideoUrlResolver / MediaSessionProbe / SubnetScanner，PlaybackEngine 归入 engine/）；README-如何编译与运行测试.md 顶部加「历史快照」提示并将当前条数校正为 170；.DS_Store 为系统杂物且已被 .gitignore 忽略，不纳入版本管理 |
+
+## alpha.12 契约补充
+
+CORE_API 升为 3。TvStatus 新增可选 positionMs、durationMs，旧调用可继续只传原有参数。CONFIG_SCHEMA 保持 1，播放偏好与断点存入独立 playback 存储。

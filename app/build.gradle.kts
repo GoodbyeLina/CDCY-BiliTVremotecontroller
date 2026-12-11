@@ -12,8 +12,8 @@ android {
         applicationId = "tvrc.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "3.0.0-alpha.8"
+        versionCode = 14
+        versionName = "3.0.0-alpha.12"
     }
 
     compileOptions {

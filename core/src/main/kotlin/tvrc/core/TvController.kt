@@ -8,7 +8,7 @@ data class Ack(val ok: Boolean, val detail: String = "")
  * [state] 是 dumpsys media_session 的 PlaybackState.state（3=播放、2=暂停、1=停止、6=缓冲…），
  * null 表示没有取到会话或格式不认识；顺序播放用它区分「播完/进程退出」和「用户暂停」。
  */
-data class TvStatus(val alive: Boolean, val playing: Boolean, val state: Int? = null)
+data class TvStatus(val alive: Boolean, val playing: Boolean, val state: Int? = null, val positionMs: Long? = null, val durationMs: Long? = null)
 
 /**
  * 电视控制端口 —— 契约已冻结（P4-3，2026-11-13，core API v1）。

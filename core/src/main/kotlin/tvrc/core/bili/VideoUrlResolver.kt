@@ -17,6 +17,10 @@ import java.io.IOException
 interface VideoUrlResolver {
     @Throws(IOException::class)
     fun resolve(bvid: String): String
+    fun resolve(bvid: String, cid: Long?): String {
+        require(cid == null) { "此解析器不支持分 P" }
+        return resolve(bvid)
+    }
 }
 
 class RealVideoUrlResolver(
@@ -24,13 +28,18 @@ class RealVideoUrlResolver(
     private val timeoutMs: Int = 15_000
 ) : VideoUrlResolver {
 
-    override fun resolve(bvid: String): String {
+    override fun resolve(bvid: String): String = resolve(bvid, null)
+
+    override fun resolve(bvid: String, cid: Long?): String {
         val viewUrl = "https://api.bilibili.com/x/web-interface/view?bvid=" + bvid
         val view = Json.parse(http.get(viewUrl, HEADERS, timeoutMs))
-        val cid = view.field("data")?.field("cid")?.longOrNull()
+        val data = view.field("data")
+        if (cid != null && data.field("pages").arrOrNull().orEmpty().none { it.field("cid").longOrNull() == cid })
+            throw IOException("视频中没有该分 P")
+        val selectedCid = cid ?: data.field("cid").longOrNull()
             ?: throw IOException("view 接口没有 cid: " + bvid)
         val playUrl = "https://api.bilibili.com/x/player/playurl?bvid=" + bvid +
-            "&cid=" + cid + "&qn=64&fnval=1"
+            "&cid=" + selectedCid + "&qn=64&fnval=1"
         val play = Json.parse(http.get(playUrl, HEADERS, timeoutMs))
         val durl = play.field("data")?.field("durl")?.arrOrNull()
         val url = durl?.firstOrNull()?.field("url")?.strOrNull()

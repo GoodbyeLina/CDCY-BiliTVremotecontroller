@@ -151,3 +151,16 @@ Windows 使用以下命令。
 APK 输出位置为 `app/build/outputs/apk/debug/app-debug.apk`。
 
 [详细需求与验收记录](docs/requirements-v3.md) · [开发记录](docs/dev/) · [MIT 许可证](LICENSE)
+
+## alpha.10 现场修复候选
+
+新增分 P 名称、选集、顺序播放及节目单分 P 选择。修补未知播放状态误跳集、点播精确续传、直播断流有限恢复与后台取证。当前候选仍待手机和电视现场复测，详见 [现场修复说明](docs/releases/alpha10-field.md)。
+
+
+## alpha.11 后台运行权限入口
+
+设备页新增电池优化豁免状态和系统申请按钮，以及后台运行与自启动设置入口。授权由用户在手机系统中确认。详见 [本版说明](docs/releases/alpha11-field.md)。
+
+## alpha.12 连续播放候选
+
+修补首集结束后媒体会话消失时的切集、提前中断断点恢复及连续播放策略冲突，包含前序分 P 选集和后台权限入口。提供 [候选 APK](dist/TVStationRemote-3.0.0-alpha.12-field.apk)、[校验文件](dist/SHA256SUMS.txt)、[版本说明](docs/releases/alpha12-field.md) 与 [任务验证材料](docs/testing/alpha12-pr-validation.md)。电视现场验收仍在进行。

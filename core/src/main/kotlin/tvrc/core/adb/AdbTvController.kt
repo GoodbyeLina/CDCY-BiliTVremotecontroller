@@ -24,7 +24,8 @@ class AdbTvController(
      * 取 dumpsys 文本的来源。为 null 时 playing 恒 false（老测试的零依赖用法）。
      * 生产由 AdbMediaSessionSource(transport) 注入。
      */
-    private val mediaSession: MediaSessionTextSource? = null
+    private val mediaSession: MediaSessionTextSource? = null,
+    private val resumePosition: (String) -> Long = { 0L }
 ) : TvController {
 
     override fun wake(): Ack = transport.wake().toAck()
@@ -34,7 +35,7 @@ class AdbTvController(
         // 失败通过起播回执交给引擎处理，重试时会重新执行停止与启动。
         val stopped = stop()
         if (!stopped.ok) return Ack(false, "停止旧播放器失败：${stopped.detail}")
-        val started = transport.startVideo(target, mpvComponent)
+        val started = transport.startVideo(target, mpvComponent, resumePosition(target))
         if (!started.ok) return started.toAck()
         return Ack(true, "started; no global media keys")
     }
@@ -52,7 +53,7 @@ class AdbTvController(
         val parsed = runCatching {
             MediaSessionProbe.parse(source.dumpMediaSessions(), mpvPackage)
         }.getOrNull()
-        return TvStatus(alive = true, playing = parsed?.playing == true, state = parsed?.state)
+        return TvStatus(alive = true, playing = parsed?.playing == true, state = parsed?.state, positionMs = parsed?.positionMs, durationMs = parsed?.durationMs)
     }
 
     private fun ShellResult.toAck(): Ack = if (ok) {

@@ -24,7 +24,9 @@ data class MediaSessionState(
     val active: Boolean,
     val playing: Boolean,
     /** PlaybackState.state 原值（3=播放，2=暂停，1=停止，6=缓冲…）；没解析到时为 null。 */
-    val state: Int? = null
+    val state: Int? = null,
+    val positionMs: Long? = null,
+    val durationMs: Long? = null
 )
 
 /**
@@ -58,6 +60,13 @@ object MediaSessionProbe {
 
         for (rawLine in dump.lineSequence()) {
             val header = SESSION_HEADER.find(rawLine)
+                ?: Regex("""^\s*([A-Za-z0-9_.]+)/\S+.*\buserId=""").find(rawLine)
+            val packageHeader = Regex("""^\s*package(?:Name)?\s*=\s*([A-Za-z0-9_.]+)\s*$""").find(rawLine)
+            if (packageHeader != null && current?.packageName != packageHeader.groupValues[1]) {
+                current?.let { sessions.add(it.build()) }
+                current = MutableSession(packageHeader.groupValues[1])
+                continue
+            }
             if (header != null) {
                 if (current != null) sessions.add(current.build())
                 current = MutableSession(header.groupValues[1])
@@ -68,10 +77,12 @@ object MediaSessionProbe {
                     val value = m.groupValues[1].toIntOrNull() ?: return@let
                     if (!s.sawState) {
                         s.sawState = true
+                        s.positionMs = Regex("""(?i)position\s*=\s*(-?\d+)""").find(rawLine)?.groupValues?.get(1)?.toLongOrNull()?.takeIf { it >= 0 }
                         s.state = value
                         s.playing = value == STATE_PLAYING
                     }
                 }
+                Regex("""(?i)(?:android.media.metadata.DURATION|duration)\s*[=:]\s*(\d+)""").find(rawLine)?.let { s.durationMs = it.groupValues[1].toLongOrNull() }
                 ACTIVE.find(rawLine)?.let { m ->
                     s.active = m.groupValues[1].equals("true", ignoreCase = true)
                 }
@@ -89,7 +100,9 @@ object MediaSessionProbe {
         var playing: Boolean = false
         var state: Int? = null
         var sawState: Boolean = false
+        var positionMs: Long? = null
+        var durationMs: Long? = null
 
-        fun build() = MediaSessionState(packageName, active, playing, state)
+        fun build() = MediaSessionState(packageName, active, playing, state, positionMs, durationMs)
     }
 }

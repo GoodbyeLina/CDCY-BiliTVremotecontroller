@@ -34,8 +34,17 @@ data class LibItem(
     val sourceUrl: String = "",
     val addedAt: Long = 0L,
     val lastPlayedAt: Long = 0L,
+    val cid: Long? = null,
+    val episodes: List<LibItem> = emptyList(),
+    val durationMs: Long = 0L,
     val favorite: Boolean = false
 ) {
+    fun playableItems(): List<LibItem> = if (episodes.isNotEmpty()) episodes.map { part ->
+        part.copy(id = id + "::" + part.bvid + (part.cid?.let { ":" + it } ?: ""), title = title + " · " + part.title)
+    } else if (kind == ItemKind.SERIES) bvids.mapIndexed { index, bv ->
+        copy(id = id + "::" + bv, kind = ItemKind.VIDEO, bvid = bv, bvids = emptyList(), title = title + " · " + (index + 1))
+    } else listOf(this)
+
     val kindLabel: String
         get() = when (kind) {
             ItemKind.VIDEO -> "视频"
@@ -45,7 +54,7 @@ data class LibItem(
 
     val episodeCount: Int
         get() = when (kind) {
-            ItemKind.SERIES -> bvids.size
+            ItemKind.SERIES -> if (episodes.isNotEmpty()) episodes.size else bvids.size
             else -> 1
         }
 
@@ -59,12 +68,15 @@ data class LibItem(
         put("subtitle", subtitle)
         put("bvid", bvid ?: "")
         put("bvids", JSONArray(bvids))
+        put("cid", cid)
+        put("episodes", JSONArray(episodes.map { it.toJson() }))
         put("roomId", roomId ?: 0L)
         put("mid", mid ?: 0L)
         put("listId", listId ?: 0L)
         put("sourceUrl", sourceUrl)
         put("addedAt", addedAt)
         put("lastPlayedAt", lastPlayedAt)
+        put("durationMs", durationMs)
         put("favorite", favorite)
     }
 
@@ -82,6 +94,9 @@ data class LibItem(
             sourceUrl = o.optString("sourceUrl"),
             addedAt = o.optLong("addedAt"),
             lastPlayedAt = o.optLong("lastPlayedAt"),
+            cid = o.optLong("cid").takeIf { it > 0 },
+            episodes = o.optJSONArray("episodes")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it)?.let { part -> fromJson(part) } } } ?: emptyList(),
+            durationMs = o.optLong("durationMs"),
             favorite = o.optBoolean("favorite")
         )
     }
@@ -245,6 +260,7 @@ data class TraceEvent(
  */
 class Store(context: Context) {
 
+    val playback = PlaybackMemory(context)
     private val dir: File = context.filesDir
     private val libFile = File(dir, "library.json")
     val keyDir: File = File(dir, "adbkey").apply { mkdirs() }
@@ -357,6 +373,7 @@ class Store(context: Context) {
 
     @Synchronized
     fun item(id: String): LibItem? = items.firstOrNull { it.id == id }
+        ?: items.asSequence().flatMap { it.playableItems().asSequence() }.firstOrNull { it.id == id }
 
     /** 去重导入：同 kind + 同目标复用一个 id，重复导入只更新标题、不新增条目。 */
     @Synchronized
@@ -370,6 +387,9 @@ class Store(context: Context) {
             fresh
         } else {
             val merged = existing.copy(
+                kind = item.kind,
+                cid = item.cid ?: existing.cid,
+                episodes = item.episodes.ifEmpty { existing.episodes },
                 title = item.title.ifBlank { existing.title },
                 subtitle = item.subtitle.ifBlank { existing.subtitle },
                 bvids = if (item.bvids.isNotEmpty()) item.bvids else existing.bvids,
@@ -385,7 +405,7 @@ class Store(context: Context) {
     @Synchronized
     fun removeItem(id: String) {
         items.removeAll { it.id == id }
-        schedules.removeAll { it.itemId == id }
+        schedules.removeAll { schedule -> schedule.allItemIds.any { it == id || it.startsWith(id + "::") } }
         persist()
     }
 
@@ -549,7 +569,7 @@ class Store(context: Context) {
 
     private fun stableId(item: LibItem): String = when (item.kind) {
         ItemKind.LIVE -> "live-" + (item.roomId ?: 0)
-        ItemKind.SERIES -> "series-" + (item.listId ?: 0) + "-" + (item.mid ?: 0)
+        ItemKind.SERIES -> if (item.bvid != null) "video-" + item.bvid else "series-" + (item.listId ?: 0) + "-" + (item.mid ?: 0)
         ItemKind.VIDEO -> "video-" + (item.bvid ?: item.sourceUrl.hashCode().toString())
     }
 

@@ -46,7 +46,7 @@ internal object MediaDiagnostics {
         e.httpStatus in listOf(401, 403, 410) -> "媒体地址失效或访问受限；有限刷新仍失败时，请稍后重试或更换内容"
         e.httpStatus == 429 -> "媒体来源请求过于频繁；请稍后再试，避免连续点击播放"
         e.failure == MediaFailure.RESOLVE -> "无法取得播放地址；请检查手机网络及内容是否可用，直播请确认仍在开播"
-        e.failure == MediaFailure.UPSTREAM_READ -> "媒体来源读取中断；请检查手机网络。视频不会自动从头重开；直播可确认开播后手动重试"
+        e.failure == MediaFailure.UPSTREAM_READ -> "媒体来源读取中断；请检查手机网络。视频不会自动从头重开；直播将确认开播状态后有限恢复"
         e.failure == MediaFailure.UPSTREAM_OPEN -> "无法连接媒体来源；有限重试后仍失败，请检查手机网络或稍后重试"
         e.httpStatus != null -> "媒体来源返回 HTTP ${e.httpStatus}；请稍后重试或更换内容，不无限重连"
         else -> "媒体传输发生异常；请导出诊断记录后重试，不自动从头重开视频"

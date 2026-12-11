@@ -38,18 +38,34 @@ object SourceParser {
     private val VIDEO_REF = Regex("(?:bilibili\\.com/video/|^)(BV[0-9A-Za-z]{8,})")
     private val SPACE_URL = Regex("space\\.bilibili\\.com/(\\d+)")
     private val PURE_DIGITS = Regex("\\d{1,12}")
-    private val SHORT_URL = Regex("https?://b23\\.tv/\\S+")
+    private val SHORT_URL = Regex("https?://(?:b23\\.tv|bili2233\\.cn)/\\S+")
 
     fun parse(raw: String?): Source {
         val text = (raw ?: "").trim().replace("\u200b", "").trim()
         if (text.isEmpty()) return Source.Unknown
 
-        if (text.contains("b23.tv")) {
+        if (text.contains("b23.tv") || text.contains("bili2233.cn")) {
             SHORT_URL.find(text)?.let { return Source.ShortLink(it.value) }
+        }
+        val uri = runCatching { java.net.URI(text) }.getOrNull()
+        val query = tvrc.core.http.HttpParsing.parseQuery(uri?.rawQuery.orEmpty())
+        val path = uri?.path.orEmpty()
+        val host = uri?.host.orEmpty()
+        if (host == "bilibili.com" || host.endsWith(".bilibili.com")) {
+            val list = Regex("/(?:list|medialist/play)/(\\d+)").find(path)
+            if (list != null) {
+                val mid = list.groupValues[1].toLongOrNull()
+                val sid = (query["sid"] ?: query["business_id"])?.toLongOrNull()
+                if (mid != null && sid != null) {
+                    return if (query["business"] == "space_series") Source.Series(mid, sid) else Source.Season(mid, sid)
+                }
+            }
         }
         LIVE_URL.find(text)?.let { return Source.LiveRoom(it.groupValues[1].toLong()) }
         SERIES_URL.find(text)?.let {
-            return Source.Series(it.groupValues[1].toLong(), it.groupValues[2].toLong())
+            val mid = it.groupValues[1].toLongOrNull() ?: return Source.Unknown
+            val id = it.groupValues[2].toLongOrNull() ?: return Source.Unknown
+            return if (query["type"] == "season") Source.Season(mid, id) else Source.Series(mid, id)
         }
         SEASON_URL.find(text)?.let {
             return Source.Season(it.groupValues[1].toLong(), it.groupValues[2].toLong())
