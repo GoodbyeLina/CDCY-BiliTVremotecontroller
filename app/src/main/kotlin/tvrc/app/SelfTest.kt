@@ -59,8 +59,7 @@ object SelfTest {
         if (cfg.tvHost.isBlank()) {
             results += Item("电视 ADB", true, false, "电视地址为空：填电视 IP（电视设置里看）")
         } else {
-            val keyStore = AdbKeyStore(store.keyDir, "adbkey")
-            val adbResults = checkAdb(cfg, activeShell) { DadbClient(cfg.tvHost, cfg.tvPort, keyStore) }
+            val adbResults = checkDevice(cfg, store, activeShell)
             results += adbResults
             // 自检结果不覆写运行服务的连接/播放状态：独立握手失败不能证明已有连接离线。
             adbResults.forEach { store.log("self-test", it.name + ": " + it.detail) }
@@ -73,6 +72,11 @@ object SelfTest {
             "共 " + store.items().size + " 条（直播 " + liveCount + "）；空的话先回「内容库」导入一个链接"
         )
         return results
+    }
+
+    fun checkDevice(cfg: AppConfig, store: Store, activeShell: ((String, Long) -> ShellResult)?): List<Item> {
+        val keyStore = AdbKeyStore(store.keyDir, "adbkey")
+        return checkAdb(cfg, activeShell) { DadbClient(cfg.tvHost, cfg.tvPort, keyStore) }
     }
 
     /**

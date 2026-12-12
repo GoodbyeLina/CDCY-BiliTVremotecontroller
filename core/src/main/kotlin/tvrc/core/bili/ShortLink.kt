@@ -140,6 +140,7 @@ class SourceExpander(
         is Source.Video -> "视频 " + source.bvid
         is Source.Series -> "合集 mid=" + source.mid + " id=" + source.listId
         is Source.Season -> "系列 mid=" + source.mid + " sid=" + source.seasonId
+        is Source.Medialist -> "收藏夹 mid=" + source.mid + " id=" + source.listId
         is Source.Up -> "UP 主 " + source.mid
         is Source.ShortLink -> "短链 " + source.url
         Source.Unknown -> "无法识别"

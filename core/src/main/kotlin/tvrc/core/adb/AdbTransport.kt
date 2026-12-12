@@ -24,7 +24,7 @@ class AdbTransport(
     private val defaultTimeoutMs: Long = 25_000,
     private val connectAttempts: Int = 3,
     private val retryOnLoss: Boolean = true,
-    private val lockTimeoutMs: Long = 30_000
+    private val lockTimeoutMs: Long = 90_000
 ) : Closeable {
 
     private val lock = ReentrantLock(true)
@@ -89,6 +89,10 @@ class AdbTransport(
                 current.shell(command, timeoutMs)
             } catch (e: AdbTimeoutException) {
                 lastError = e.message
+                // The shell stream is no longer synchronized after a read timeout. Discard it so
+                // the next command reconnects instead of consuming stale packets from the timed-out shell.
+                runCatching { current.close() }
+                client = null
                 ShellResult(-1, "", "timeout: ${e.message}")
             } catch (e: IOException) {
                 lastError = e.message
@@ -125,8 +129,9 @@ class AdbTransport(
 
     fun stopApp(pkg: String): ShellResult = shell("am force-stop $pkg")
 
-    fun startVideo(url: String, component: String): ShellResult =
-        shell("am start -a android.intent.action.VIEW -d ${escapeForShell(url)} -n $component")
+    fun startVideo(url: String, component: String, positionMs: Long = 0L): ShellResult =
+        shell("am start -a android.intent.action.VIEW -d ${escapeForShell(url)} -n $component" +
+            if (positionMs > 0) " --ei position ${positionMs.coerceAtMost(Int.MAX_VALUE.toLong())}" else "")
 
     /** 存活判定：pidof → ps -A → ps | grep（F-04，Android 8+ ps 只列 shell 用户）。 */
     fun isAlive(pkg: String): Boolean {
