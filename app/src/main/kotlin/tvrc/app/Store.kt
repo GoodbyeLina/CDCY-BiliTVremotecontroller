@@ -34,8 +34,21 @@ data class LibItem(
     val sourceUrl: String = "",
     val addedAt: Long = 0L,
     val lastPlayedAt: Long = 0L,
+    val cid: Long? = null,
+    val episodes: List<LibItem> = emptyList(),
+    val durationMs: Long = 0L,
     val favorite: Boolean = false
 ) {
+    /** 兼容旧数据：多 P / 多稿件即使旧版本错存成 VIDEO，也归到合集。 */
+    val isCollection: Boolean
+        get() = kind == ItemKind.SERIES || episodes.size > 1 || bvids.size > 1
+
+    fun playableItems(): List<LibItem> = if (episodes.isNotEmpty()) episodes.map { part ->
+        part.copy(id = id + "::" + part.bvid + (part.cid?.let { ":" + it } ?: ""), title = title + " · " + part.title)
+    } else if (kind == ItemKind.SERIES) bvids.mapIndexed { index, bv ->
+        copy(id = id + "::" + bv, kind = ItemKind.VIDEO, bvid = bv, bvids = emptyList(), title = title + " · " + (index + 1))
+    } else listOf(this)
+
     val kindLabel: String
         get() = when (kind) {
             ItemKind.VIDEO -> "视频"
@@ -44,8 +57,8 @@ data class LibItem(
         }
 
     val episodeCount: Int
-        get() = when (kind) {
-            ItemKind.SERIES -> bvids.size
+        get() = when {
+            isCollection -> if (episodes.isNotEmpty()) episodes.size else bvids.size
             else -> 1
         }
 
@@ -59,12 +72,15 @@ data class LibItem(
         put("subtitle", subtitle)
         put("bvid", bvid ?: "")
         put("bvids", JSONArray(bvids))
+        put("cid", cid)
+        put("episodes", JSONArray(episodes.map { it.toJson() }))
         put("roomId", roomId ?: 0L)
         put("mid", mid ?: 0L)
         put("listId", listId ?: 0L)
         put("sourceUrl", sourceUrl)
         put("addedAt", addedAt)
         put("lastPlayedAt", lastPlayedAt)
+        put("durationMs", durationMs)
         put("favorite", favorite)
     }
 
@@ -82,6 +98,9 @@ data class LibItem(
             sourceUrl = o.optString("sourceUrl"),
             addedAt = o.optLong("addedAt"),
             lastPlayedAt = o.optLong("lastPlayedAt"),
+            cid = o.optLong("cid").takeIf { it > 0 },
+            episodes = o.optJSONArray("episodes")?.let { a -> (0 until a.length()).mapNotNull { a.optJSONObject(it)?.let { part -> fromJson(part) } } } ?: emptyList(),
+            durationMs = o.optLong("durationMs"),
             favorite = o.optBoolean("favorite")
         )
     }
@@ -245,6 +264,7 @@ data class TraceEvent(
  */
 class Store(context: Context) {
 
+    val playback = PlaybackMemory(context)
     private val dir: File = context.filesDir
     private val libFile = File(dir, "library.json")
     val keyDir: File = File(dir, "adbkey").apply { mkdirs() }
@@ -357,6 +377,7 @@ class Store(context: Context) {
 
     @Synchronized
     fun item(id: String): LibItem? = items.firstOrNull { it.id == id }
+        ?: items.asSequence().flatMap { it.playableItems().asSequence() }.firstOrNull { it.id == id }
 
     /** 去重导入：同 kind + 同目标复用一个 id，重复导入只更新标题、不新增条目。 */
     @Synchronized
@@ -364,14 +385,19 @@ class Store(context: Context) {
         val stableId = item.id.ifBlank { stableId(item) }
         val existing = items.firstOrNull { it.id == stableId }
         return if (existing == null) {
-            val fresh = item.copy(id = stableId, addedAt = if (item.addedAt > 0) item.addedAt else System.currentTimeMillis())
+            val fresh = item.copy(id = stableId,
+                title = item.title.ifBlank { WebVideo.site(item.sourceUrl)?.let { "$it 视频" } ?: "视频" },
+                addedAt = if (item.addedAt > 0) item.addedAt else System.currentTimeMillis())
             items += fresh
             persist()
             fresh
         } else {
             val merged = existing.copy(
+                kind = item.kind,
+                cid = item.cid ?: existing.cid,
+                episodes = item.episodes.ifEmpty { existing.episodes },
                 title = item.title.ifBlank { existing.title },
-                subtitle = item.subtitle.ifBlank { existing.subtitle },
+                subtitle = if (item.title.isBlank()) existing.subtitle else item.subtitle.ifBlank { existing.subtitle },
                 bvids = if (item.bvids.isNotEmpty()) item.bvids else existing.bvids,
                 favorite = existing.favorite
             )
@@ -385,7 +411,14 @@ class Store(context: Context) {
     @Synchronized
     fun removeItem(id: String) {
         items.removeAll { it.id == id }
-        schedules.removeAll { it.itemId == id }
+        schedules.replaceAll { schedule ->
+            val remaining = schedule.allItemIds.filterNot { it == id || it.startsWith(id + "::") }
+            if (remaining == schedule.allItemIds) schedule
+            else schedule.copy(itemId = remaining.firstOrNull().orEmpty(), itemIds = remaining,
+                title = remaining.mapNotNull(::item).joinToString(" → ") { it.title })
+        }
+        schedules.removeAll { it.allItemIds.isEmpty() }
+        if (playback.fallbackId == id || playback.fallbackId.startsWith(id + "::")) playback.fallbackId = ""
         persist()
     }
 
@@ -443,6 +476,20 @@ class Store(context: Context) {
     }
 
     @Synchronized
+    fun updateSchedule(updated: ScheduleItem) {
+        val idx = schedules.indexOfFirst { it.id == updated.id }
+        if (idx < 0) return
+        val previous = schedules[idx]
+        val changedTime = previous.hour != updated.hour || previous.minute != updated.minute || previous.days != updated.days
+        schedules[idx] = updated.copy(
+            itemId = updated.allItemIds.firstOrNull().orEmpty(),
+            itemIds = updated.allItemIds,
+            lastRunKey = if (changedTime) "" else previous.lastRunKey
+        )
+        persist()
+    }
+
+    @Synchronized
     fun markScheduleRun(id: String, runKey: String) {
         val idx = schedules.indexOfFirst { it.id == id }
         if (idx >= 0) {
@@ -496,7 +543,8 @@ class Store(context: Context) {
     fun runs(): List<RunRecord> = runs.takeLast(60).reversed()
 
     @Synchronized
-    fun log(kind: String, text: String) {
+    fun log(kind: String, message: String) {
+        val text = WebVideo.redact(message)
         runs += RunRecord(System.currentTimeMillis(), kind, text)
         if (runs.size > 200) runs = runs.takeLast(200).toMutableList()
         persist()
@@ -519,8 +567,8 @@ class Store(context: Context) {
             area = area,
             action = action,
             status = status,
-            summary = summary,
-            details = details.take(4_000),
+            summary = WebVideo.redact(summary),
+            details = WebVideo.redact(details).take(4_000),
             elapsedMs = elapsedMs
         )
         traces += event
@@ -530,7 +578,7 @@ class Store(context: Context) {
         runCatching {
             logFile.appendText(
                 "[" + event.atMs + "] " + area + " / " + action + " [" + status.label + "] " +
-                    summary + elapsed + if (details.isBlank()) "\n" else "\n  " + details.replace("\n", "\n  ") + "\n"
+                    event.summary + elapsed + if (event.details.isBlank()) "\n" else "\n  " + event.details.replace("\n", "\n  ") + "\n"
             )
         }
     }
@@ -549,7 +597,7 @@ class Store(context: Context) {
 
     private fun stableId(item: LibItem): String = when (item.kind) {
         ItemKind.LIVE -> "live-" + (item.roomId ?: 0)
-        ItemKind.SERIES -> "series-" + (item.listId ?: 0) + "-" + (item.mid ?: 0)
+        ItemKind.SERIES -> if (item.bvid != null) "video-" + item.bvid else "series-" + (item.listId ?: 0) + "-" + (item.mid ?: 0)
         ItemKind.VIDEO -> "video-" + (item.bvid ?: item.sourceUrl.hashCode().toString())
     }
 

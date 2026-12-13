@@ -58,6 +58,7 @@ class MainActivity : Activity() {
 
     private var tab = 0
     private var filter = "全部"
+    private val expandedCollections = mutableSetOf<String>()
     private var searchQuery = ""
     private var draft = ""
     private var importField: EditText? = null
@@ -339,8 +340,8 @@ class MainActivity : Activity() {
         val items = store.items()
             .filter { item ->
                 when (filter) {
-                    "视频" -> item.kind == ItemKind.VIDEO
-                    "合集" -> item.kind == ItemKind.SERIES
+                    "视频" -> item.kind == ItemKind.VIDEO && !item.isCollection
+                    "合集" -> item.isCollection
                     "直播" -> item.kind == ItemKind.LIVE
                     "收藏" -> item.favorite
                     else -> true
@@ -394,7 +395,7 @@ class MainActivity : Activity() {
         val c = card()
         c.addView(label("导入内容", 15f, T.TEXT, true))
         c.addView(vpad(4))
-        c.addView(label("支持：房间号 / live.bilibili.com 网址 / BV 号 / 合集链接 / b23.tv 短链 / 整段分享文案。可一次粘贴多条（每行一条），也可以从 txt 文档导入。", 11f, T.DIM))
+        c.addView(label("支持视频直链、抖音/爱奇艺/YouTube 分享链接，以及 B 站直播、分 P、合集和收藏夹。可粘贴分享文案、多行链接或从 txt 导入。", 11f, T.DIM))
         c.addView(vpad(8))
         val input = EditText(this).apply {
             hint = "粘贴分享文案或网址"
@@ -431,6 +432,13 @@ class MainActivity : Activity() {
         })
         r.addView(hpad(8))
         r.addView(button("从文件导入", false) { pickTextFile() })
+        r.addView(button("导入并播放", false) {
+            val raw = input.text.toString().trim()
+            if (raw.isBlank()) toast("先粘贴一个链接")
+            else doImport(raw) { imported ->
+                if (imported.isNotEmpty()) playImported(imported)
+            }
+        })
         r.addView(hpad(8))
         if (importMessage.isNotBlank()) r.addView(label(importMessage, 11f, T.DIM))
         c.addView(r)
@@ -482,10 +490,11 @@ class MainActivity : Activity() {
 
     private fun itemCard(item: LibItem): View {
         val c = card(12)
+        val collection = item.isCollection
         val r1 = row()
-        r1.addView(badge(item.kindLabel, when (item.kind) {
-            ItemKind.LIVE -> T.ERR
-            ItemKind.SERIES -> T.WARN
+        r1.addView(badge(if (collection) "合集" else item.kindLabel, when {
+            collection -> T.WARN
+            item.kind == ItemKind.LIVE -> T.ERR
             else -> T.ACCENT
         }))
         r1.addView(hpad(8))
@@ -502,9 +511,20 @@ class MainActivity : Activity() {
         c.addView(vpad(8))
         val actions = row()
         actions.addView(button("播放", true) {
-            PlaybackService.playItem(this, item.id)
-            toast("正在拉起：" + item.title)
+            if (WebVideo.site(item.sourceUrl) != null && store.playback.webVideoEndpoint.isBlank()) {
+                toast("请在设备页设置电脑解析服务后播放")
+            } else {
+                PlaybackService.playItem(this, item.id)
+                toast("正在拉起：" + item.title)
+            }
         })
+        if (collection) {
+            actions.addView(hpad(8))
+            actions.addView(button(if (item.id in expandedCollections) "收起" else "展开视频（${item.episodeCount}）", false) {
+                if (!expandedCollections.add(item.id)) expandedCollections.remove(item.id)
+                renderLibraryResults()
+            })
+        }
         actions.addView(hpad(8))
         actions.addView(button(if (item.favorite) "取消收藏" else "收藏", false) {
             store.setFavorite(item.id, !item.favorite)
@@ -518,10 +538,37 @@ class MainActivity : Activity() {
             }
         })
         c.addView(actions)
+        if (collection && item.id in expandedCollections) {
+            item.playableItems().forEachIndexed { index, part ->
+                val partRow = row().apply { setPadding(dp(10), dp(5), 0, dp(5)) }
+                partRow.addView(label("${index + 1}.", 12f, T.DIM))
+                partRow.addView(hpad(5))
+                partRow.addView(label(part.title.substringAfter(" · "), 12f, T.TEXT).apply {
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                })
+                partRow.addView(button("播放", false) {
+                    PlaybackService.playPlaylist(this, listOf(part.id))
+                    toast("播放：${part.title.substringAfter(" · ")}")
+                })
+                c.addView(partRow)
+            }
+        }
         return c
     }
 
-    private fun doImport(raw: String) {
+    private fun playImported(items: List<LibItem>) {
+        val ready = if (store.playback.webVideoEndpoint.isBlank()) {
+            items.filter { WebVideo.site(it.sourceUrl) == null }
+        } else items
+        if (ready.size != items.size) {
+            toast("链接已保存。请在设备页设置电脑解析服务后播放")
+        }
+        if (ready.isNotEmpty()) PlaybackService.playPlaylist(this, ready.map { it.id }, "manual")
+    }
+
+    private fun doImport(raw: String, onImported: ((List<LibItem>) -> Unit)? = null) {
         if (importing) return
         importing = true
         importMessage = "正在识别…"
@@ -538,7 +585,8 @@ class MainActivity : Activity() {
                 SourceExpander(UrlConnectionRedirectFollower()),
                 RealBiliLiveApi(UrlConnectionHttpText()),
                 RealBiliArchiveApi(UrlConnectionHttpText()),
-                ViewInfoApi(UrlConnectionHttpText())
+                ViewInfoApi(UrlConnectionHttpText()),
+                webVideoEndpoint = store.playback.webVideoEndpoint
             )
             val saved = mutableListOf<LibItem>()
             val notes = mutableListOf<String>()
@@ -593,6 +641,7 @@ class MainActivity : Activity() {
                     toast(reason)
                 }
                 render()
+                onImported?.invoke(savedItems)
             }
         }
     }
@@ -607,6 +656,7 @@ class MainActivity : Activity() {
         head.addView(hpad(6))
         head.addView(button("新建", true) { addScheduleDialog() })
         content.addView(head)
+        content.addView(continuousPlaybackCard())
         content.addView(vpad(6))
 
         if (store.schedules().isEmpty()) {
@@ -636,7 +686,7 @@ class MainActivity : Activity() {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         col.addView(label(s.title, 14f, T.TEXT, true))
         col.addView(label(
-            s.daysText() + (if (s.wake) " · 先唤醒电视" else "") +
+            s.daysText() + (if (s.wake) " · 尝试唤醒待机电视" else "") +
                 (if (ids.size > 1) " · " + ids.size + " 个内容" else ""),
             11f, T.DIM
         ))
@@ -676,6 +726,8 @@ class MainActivity : Activity() {
             })
             actions.addView(hpad(8))
         }
+        actions.addView(button("修改节目单", false) { editScheduleDialog(s) })
+        actions.addView(hpad(8))
         actions.addView(button("立即执行", false) {
             if (ids.size > 1) PlaybackService.playPlaylist(this, ids, "schedule")
             else ids.firstOrNull()?.let { PlaybackService.playItem(this, it, "schedule") }
@@ -690,20 +742,93 @@ class MainActivity : Activity() {
         return c
     }
 
-    private fun startPlaylistDialog() {
-        pickItemsDialog("顺序播放", "下一步") { chosen ->
+    private fun continuousPlaybackCard(): View {
+        val c = card(12)
+        c.addView(label("连续播放", 14f, T.TEXT, true))
+        c.addView(toggleRow("自动续播未播放完的视频", store.playback.autoResume) { store.playback.autoResume = it })
+        c.addView(label("每 5 秒记录电视返回的进度；再次播放或服务重启时续播。手动停止后需点击播放。", 11f, T.DIM))
+        c.addView(button("指定视频循环播放", true) { startPlaylistDialog(true) })
+        val fallback = store.item(store.playback.fallbackId)
+        val idleText = when {
+            store.playback.randomFavorites -> "随机播放收藏视频"
+            fallback != null -> fallback.title
+            else -> "未设置"
+        }
+        c.addView(label("空闲播放：$idleText", 12f, T.TEXT))
+        c.addView(button("选择空闲播放内容", false) { pickIdleContent() })
+        c.addView(toggleRow("空闲时随机播放收藏视频", store.playback.randomFavorites) {
+            store.playback.randomFavorites = it
+            if (it) { store.playback.stopped = false; Ctl.onExplicitPlay() }
+        })
+        c.addView(label("指定播放与到点节目单优先；空闲时循环默认合集，或随机播放收藏的视频。", 11f, T.DIM))
+        return c
+    }
+
+    private fun pickIdleContent() {
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val search = EditText(this).apply { hint = "搜索视频或合集"; setSingleLine(true) }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(search)
+        body.addView(ScrollView(this).apply { addView(list) },
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(300)))
+        val dialog = AlertDialog.Builder(this).setTitle("空闲时播放").setView(body)
+            .setNegativeButton("取消", null).create()
+        fun select(id: String = "", random: Boolean = false) {
+            store.playback.randomFavorites = random
+            store.playback.fallbackId = id
+            if (random || id.isNotEmpty()) {
+                store.playback.stopped = false
+                Ctl.onExplicitPlay()
+            }
+            PlaybackService.ensureRunning(this)
+            dialog.dismiss()
+            render()
+        }
+        fun refresh() {
+            val query = search.text.toString().trim()
+            list.removeAllViews()
+            list.addView(button("关闭空闲播放", false) { select() })
+            list.addView(button("随机播放收藏的视频", false) { select(random = true) })
+            store.items().filter { (it.kind == ItemKind.VIDEO || it.isCollection) &&
+                (it.title.contains(query, ignoreCase = true) || it.subtitle.contains(query, ignoreCase = true)) }
+                .forEach { item -> list.addView(button(item.title, false) { select(item.id) }) }
+        }
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = refresh()
+            override fun afterTextChanged(s: android.text.Editable?) = Unit
+        })
+        refresh()
+        dialog.show()
+    }
+
+    private fun startPlaylistDialog(repeat: Boolean = false) {
+        val label = if (repeat) "循环播放" else "顺序播放"
+        pickItemsDialog(label, "下一步") { chosen ->
             orderItemsDialog("调整播放顺序", chosen) { ordered ->
-                PlaybackService.playPlaylist(this, ordered.map { it.id }, "manual")
-                toast("已开始顺序播放：" + ordered.size + " 个内容")
+                PlaybackService.playPlaylist(this, ordered.map { it.id }, "manual", repeat)
+                toast("已开始" + label + "：" + ordered.size + " 个内容")
             }
         }
     }
 
     private fun addScheduleDialog() {
-        pickItemsDialog("新建节目单", "下一步") { chosen ->
+        pickItemsDialog("新建节目单", "下一步", allowImport = true) { chosen ->
             orderItemsDialog("调整播放顺序", chosen) { ordered ->
                 showScheduleTimeDialog(ordered)
             }
+        }
+    }
+
+    private fun editScheduleDialog(schedule: ScheduleItem) {
+        val selected = schedule.allItemIds.mapNotNull { store.item(it) }
+        if (selected.isEmpty()) {
+            toast("节目单里的内容已删除，请重新新建")
+            return
+        }
+        val preselected = selected.flatMap { if (it.isCollection) it.playableItems() else listOf(it) }.map { it.id }.toSet()
+        pickItemsDialog("修改节目单 · ${schedule.title}", "下一步", preselected) { chosen ->
+            orderItemsDialog("调整播放顺序", chosen) { ordered -> showScheduleTimeDialog(ordered, schedule) }
         }
     }
 
@@ -740,7 +865,7 @@ class MainActivity : Activity() {
                 r.addView(label((index + 1).toString() + ".", 12f, T.DIM))
                 r.addView(hpad(6))
                 val name = label(
-                    item.title + (if (item.kind == ItemKind.SERIES) "（" + item.bvids.size + " 集）" else ""),
+                    item.title + (if (item.isCollection) "（" + item.episodeCount + " 集）" else ""),
                     13f, T.TEXT
                 )
                 name.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -775,9 +900,16 @@ class MainActivity : Activity() {
     /**
      * 多选内容库条目；勾选顺序就是播放顺序，合集会在播放服务里自动展开成每一集。
      */
-    private fun pickItemsDialog(title: String, positive: String, onPick: (List<LibItem>) -> Unit) {
-        val items = store.items()
-        if (items.isEmpty()) {
+    private fun pickItemsDialog(
+        title: String,
+        positive: String,
+        preselected: Set<String> = emptySet(),
+        allowImport: Boolean = false,
+        onPick: (List<LibItem>) -> Unit
+    ) {
+        val roots = store.items()
+        val playable = roots.flatMap { if (it.isCollection) it.playableItems() else listOf(it) }
+        if (playable.isEmpty() && !allowImport) {
             toast("先去内容库导入内容")
             return
         }
@@ -785,28 +917,88 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(8), dp(18), dp(4))
         }
-        box.addView(label("先勾选内容，下一步可调整播放顺序；合集会自动展开为每一集。", 11f, T.DIM))
+        box.addView(label("点合集可展开分 P / 剧集；勾选合集会选择全部分集。", 11f, T.DIM))
         box.addView(vpad(6))
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val picked = LinkedHashSet<String>()
-        val checks = mutableListOf<CheckBox>()
-        items.forEach { item ->
+        val picked = LinkedHashSet<String>().apply { addAll(preselected) }
+        lateinit var rebuild: () -> Unit
+        val collectionChecks = mutableMapOf<String, CheckBox>()
+        var syncingParent = false
+        if (allowImport) {
+            val text = EditText(this).apply {
+                hint = "粘贴网址或分享文案，可输入多行"
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                maxLines = 3
+            }
+            box.addView(text)
+            box.addView(button("解析并加入节目单", false) {
+                val raw = text.text.toString().trim()
+                if (raw.isEmpty()) toast("先粘贴一个链接")
+                else doImport(raw) { imported ->
+                    picked.addAll(imported.flatMap { it.playableItems() }.map { it.id })
+                    if (imported.isNotEmpty()) text.text.clear()
+                    rebuild()
+                }
+            })
+        }
+        fun addCheck(item: LibItem, indent: Boolean = false) {
             val cb = CheckBox(this).apply {
-                text = item.kindLabel + " · " + item.title +
-                    (if (item.kind == ItemKind.SERIES) "（" + item.bvids.size + " 集）" else "")
+                text = (if (item.isCollection) "分集" else item.kindLabel) + " · " + item.title
                 setTextColor(T.TEXT)
                 textSize = 14f
+                if (indent) setPadding(dp(26), paddingTop, paddingRight, paddingBottom)
                 setOnCheckedChangeListener { _, checked ->
                     if (checked) picked += item.id else picked -= item.id
+                    val parentId = item.id.substringBefore("::")
+                    val parent = collectionChecks[parentId]
+                    if (parent != null) {
+                        val allSelected = store.item(parentId)?.playableItems()?.all { it.id in picked } == true
+                        syncingParent = true
+                        parent.isChecked = allSelected
+                        syncingParent = false
+                    }
                 }
             }
-            checks += cb
+            cb.isChecked = item.id in picked
             list.addView(cb)
         }
+        rebuild = {
+            list.removeAllViews()
+            collectionChecks.clear()
+            picked.retainAll(store.items().flatMap { it.playableItems() }.map { it.id }.toSet())
+            store.items().forEach { root ->
+                if (root.isCollection) {
+                    val header = row()
+                    val group = root.playableItems()
+                    val groupIds = group.map { it.id }
+                    val parent = CheckBox(this).apply {
+                        text = "合集 · ${root.title}（${root.episodeCount} 集）"
+                        setTextColor(T.TEXT)
+                        textSize = 14f
+                        isChecked = groupIds.isNotEmpty() && groupIds.all { it in picked }
+                        setOnCheckedChangeListener { _, checked ->
+                            if (syncingParent) return@setOnCheckedChangeListener
+                            if (checked) picked.addAll(groupIds) else picked.removeAll(groupIds.toSet())
+                            rebuild()
+                        }
+                    }
+                    collectionChecks[root.id] = parent
+                    parent.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    header.addView(parent)
+                    header.addView(chip(if (root.id in expandedCollections) "收起" else "展开", false) {
+                        if (!expandedCollections.add(root.id)) expandedCollections.remove(root.id)
+                        rebuild()
+                    })
+                    list.addView(header)
+                    if (root.id in expandedCollections) group.forEach { addCheck(it, true) }
+                } else addCheck(root)
+            }
+        }
+        rebuild()
         val bulk = row()
-        bulk.addView(button("全选", false) { checks.forEach { it.isChecked = true } })
+        bulk.addView(button("全选", false) { picked.addAll(store.items().flatMap { it.playableItems() }.map { it.id }); rebuild() })
         bulk.addView(hpad(6))
-        bulk.addView(button("清空", false) { checks.forEach { it.isChecked = false } })
+        bulk.addView(button("清空", false) { picked.clear(); rebuild() })
         box.addView(bulk)
         box.addView(vpad(4))
         val scroll = ScrollView(this).apply {
@@ -822,14 +1014,14 @@ class MainActivity : Activity() {
             .setView(box)
             .setNegativeButton("取消", null)
             .setPositiveButton(positive) { _, _ ->
-                val chosen = picked.mapNotNull { id -> items.firstOrNull { it.id == id } }
+                val chosen = picked.mapNotNull(store::item)
                 if (chosen.isEmpty()) toast("至少选一条")
                 else onPick(chosen)
             }
             .show()
     }
 
-    private fun showScheduleTimeDialog(chosen: List<LibItem>) {
+    private fun showScheduleTimeDialog(chosen: List<LibItem>, existing: ScheduleItem? = null) {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(8), dp(18), dp(4))
@@ -843,9 +1035,9 @@ class MainActivity : Activity() {
 
         box.addView(vpad(10))
         box.addView(label("时间", 12f, T.DIM))
-        val timeBtn = button("20:00", false) { }
-        var hour = 20
-        var minute = 0
+        var hour = existing?.hour ?: 20
+        var minute = existing?.minute ?: 0
+        val timeBtn = button("%02d:%02d".format(hour, minute), false) { }
         timeBtn.setOnClickListener {
             TimePickerDialog(this, { _, h, m ->
                 hour = h; minute = m
@@ -858,11 +1050,15 @@ class MainActivity : Activity() {
         box.addView(label("重复（不选=每天）", 12f, T.DIM))
         val daysRow = row()
         val dayNames = listOf("一", "二", "三", "四", "五", "六", "日")
-        val picked = mutableSetOf<Int>()
+        val picked = existing?.days?.toMutableSet() ?: mutableSetOf()
         dayNames.forEachIndexed { idx, name ->
-            val dayChip = chip(name, false) { }
+            val d = idx + 1
+            val dayChip = chip(name, d in picked) { }
+            if (d in picked) {
+                dayChip.background = rounded(T.ACCENT, 20)
+                dayChip.setTextColor(0xFF141414.toInt())
+            }
             dayChip.setOnClickListener {
-                val d = idx + 1
                 if (!picked.add(d)) picked.remove(d)
                 dayChip.background = if (d in picked) rounded(T.ACCENT, 20) else rounded(T.CARD_HI, 20, 1, T.LINE)
                 dayChip.setTextColor(if (d in picked) 0xFF141414.toInt() else T.DIM)
@@ -874,27 +1070,27 @@ class MainActivity : Activity() {
 
         box.addView(vpad(10))
         val wakeRow = row()
-        wakeRow.addView(label("先唤醒电视", 13f, T.TEXT))
+        wakeRow.addView(label("尝试唤醒待机电视（需 ADB 在线）", 13f, T.TEXT))
         wakeRow.addView(android.widget.Space(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
-        val wakeSw = Switch(this).apply { isChecked = true }
+        val wakeSw = Switch(this).apply { isChecked = existing?.wake ?: true }
         wakeRow.addView(wakeSw)
         box.addView(wakeRow)
 
         val title = if (chosen.size == 1) chosen.first().title
         else chosen.size.toString() + " 个内容 · 共 " + episodes + " 集"
         AlertDialog.Builder(this)
-            .setTitle("新建节目单")
+            .setTitle(if (existing == null) "新建节目单" else "修改节目单")
             .setView(box)
             .setNegativeButton("取消", null)
             .setPositiveButton("保存") { _, _ ->
-                store.addSchedule(
-                    ScheduleItem(
-                        id = "", itemId = chosen.first().id, title = title,
-                        hour = hour, minute = minute, days = picked.toSet(), wake = wakeSw.isChecked,
-                        itemIds = chosen.map { it.id }
-                    )
+                val updated = ScheduleItem(
+                    id = existing?.id.orEmpty(), itemId = chosen.first().id, title = title,
+                    hour = hour, minute = minute, days = picked.toSet(), wake = wakeSw.isChecked,
+                    enabled = existing?.enabled ?: true, lastRunKey = existing?.lastRunKey.orEmpty(),
+                    itemIds = chosen.map { it.id }
                 )
-                store.log("schedule", "新增：" + title + " " + "%02d:%02d".format(hour, minute) +
+                if (existing == null) store.addSchedule(updated) else store.updateSchedule(updated)
+                store.log("schedule", (if (existing == null) "新增：" else "修改：") + title + " " + "%02d:%02d".format(hour, minute) +
                     "（" + chosen.size + " 个内容 / " + episodes + " 集）")
                 render()
             }
@@ -918,7 +1114,7 @@ class MainActivity : Activity() {
         head.addView(sw)
         content.addView(head)
         content.addView(vpad(4))
-        content.addView(label("开关打开后每 " + store.pollSeconds + " 秒轮询一次；有房间在播自动降频省电", 11f, T.DIM))
+        content.addView(label("开关打开后每 " + store.pollSeconds + " 秒轮询一次；抢播前只可唤醒仍在线的待机电视。", 11f, T.DIM))
         content.addView(vpad(8))
 
         val addRow = row()
@@ -949,10 +1145,10 @@ class MainActivity : Activity() {
                     MonitorItem(
                         roomId = source.roomId,
                         title = info?.title?.takeIf { it.isNotBlank() } ?: ("直播间 " + source.roomId),
-                        lastLive = info?.live ?: false
+                        lastLive = false
                     )
                 )
-                runOnUiThread { render(); toast("已加入监控") }
+                runOnUiThread { PlaybackService.ensureRunning(this); render(); toast("已加入监控，开启重点抢播可打断其他内容") }
             }
         })
         content.addView(addRow)
@@ -986,15 +1182,23 @@ class MainActivity : Activity() {
         c.addView(label("房间 " + m.roomId, 11f, T.DIM))
         c.addView(vpad(8))
 
-        c.addView(toggleRow("启用", m.enabled) { v -> store.updateMonitor(m.copy(enabled = v)); render() })
+        fun updateMonitorField(transform: (MonitorItem) -> MonitorItem) {
+            val latest = store.monitors().firstOrNull { it.roomId == m.roomId } ?: return
+            store.updateMonitor(transform(latest))
+        }
+        c.addView(toggleRow("启用", m.enabled) { v ->
+            updateMonitorField { it.copy(enabled = v, lastLive = if (v) false else it.lastLive) }
+            PlaybackService.ensureRunning(this); render()
+        })
         c.addView(toggleRow("重点抢播（会打断当前播放）", m.priority > 0) { v ->
-            store.updateMonitor(m.copy(priority = if (v) 1 else 0)); render()
+            updateMonitorField { it.copy(priority = if (v) 1 else 0, lastLive = if (v) false else it.lastLive) }
+            PlaybackService.ensureRunning(this); render()
         })
         c.addView(toggleRow("允许覆盖手动停止", m.allowOverride) { v ->
-            store.updateMonitor(m.copy(allowOverride = v)); render()
+            updateMonitorField { it.copy(allowOverride = v) }; render()
         })
-        c.addView(toggleRow("抢播前先唤醒电视", m.autoWake) { v ->
-            store.updateMonitor(m.copy(autoWake = v)); render()
+        c.addView(toggleRow("抢播前尝试唤醒待机电视", m.autoWake) { v ->
+            updateMonitorField { it.copy(autoWake = v) }; render()
         })
         c.addView(vpad(6))
         val actions = row()
@@ -1067,6 +1271,8 @@ class MainActivity : Activity() {
         t.addView(label("按顺序检查：外网 → 局域网 → 端口 → 电视 ADB → 播放器 → 内容库", 11f, T.DIM))
         t.addView(vpad(8))
         t.addView(button(if (selfTesting) "检测中…" else "开始自检", true) { runSelfTest() })
+        t.addView(button("批量检测电视", false) { checkMultipleTvs() })
+        t.addView(button("导入电视本地视频", false) { importTvFiles() })
         if (selfTest.isNotEmpty()) {
             t.addView(vpad(10))
             selfTest.forEach { r ->
@@ -1086,6 +1292,35 @@ class MainActivity : Activity() {
         }
         content.addView(t)
 
+        content.addView(section("抖音 / 爱奇艺 / YouTube"))
+        content.addView(button("设置电脑解析服务", false) {
+            val input = EditText(this).apply {
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+                setSingleLine()
+                setText(store.playback.webVideoEndpoint)
+            }
+            AlertDialog.Builder(this).setTitle("粘贴电脑解析服务地址").setView(input)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存") { _, _ ->
+                    val endpoint = input.text.toString().trim()
+                    if (endpoint.isEmpty() || runCatching { WebVideo.target(endpoint, "https://youtu.be/example") }.isSuccess) {
+                        store.playback.webVideoEndpoint = endpoint
+                        toast("已保存")
+                    } else toast("请粘贴电脑解析服务输出的完整地址")
+                }.show()
+        })
+        content.addView(section("后台运行权限"))
+        val power = getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
+        val exempt = power.isIgnoringBatteryOptimizations(packageName)
+        content.addView(label(if (exempt) "电池优化豁免已允许" else "电池优化豁免未允许", 13f, T.TEXT))
+        content.addView(label("息屏播放需要持续联网。系统确认后可获得电池优化豁免；后台运行与自启动请在应用设置中允许。", 12f, T.DIM))
+        content.addView(button(if (exempt) "查看电池优化设置" else "申请电池优化豁免", false) {
+            val intent = if (exempt) Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            else Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                android.net.Uri.parse("package:" + packageName))
+            runCatching { startActivity(intent) }.onFailure { openBackgroundSettings() }
+        })
+        content.addView(button("后台运行与自启动设置", false) { openBackgroundSettings() })
         content.addView(section("诊断"))
         val d = card()
         d.addView(label("查看最近的导入、播放、电视反馈与失败原因；导出时包含配置、运行环境和完整事件。", 11f, T.DIM))
@@ -1207,6 +1442,72 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun checkMultipleTvs() {
+        if (selfTesting) return
+        val input = EditText(this).apply { hint = "每行一个 IPv4 地址，可加 :端口"; minLines = 3 }
+        AlertDialog.Builder(this).setTitle("批量检测电视 ADB 和播放器").setView(input)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("检测") { _, _ ->
+                val base = store.config()
+                val lines = input.text.toString().lineSequence().map(String::trim).filter(String::isNotEmpty).distinct().toList()
+                val targets = lines.mapNotNull { line ->
+                    val host = line.substringBefore(':')
+                    val port = if (':' in line) line.substringAfter(':').toIntOrNull() else 5555
+                    val parts = host.split('.')
+                    if (parts.size != 4 || parts.any { !it.matches(Regex("[0-9]{1,3}")) || it.toInt() > 255 } ||
+                        port == null || port !in 1..65535) null else base.copy(tvHost = host, tvPort = port)
+                }
+                if (targets.isEmpty() || targets.size != lines.size || targets.size > 8) {
+                    toast("请输入 1 到 8 个有效的 IPv4 地址和端口")
+                    return@setPositiveButton
+                }
+                selfTesting = true
+                selfTest = emptyList()
+                render()
+                Ctl.bg {
+                    val results = targets.flatMap { cfg ->
+                        runCatching { SelfTest.checkDevice(cfg, store, Ctl.service?.activeAdbShell(cfg)) }
+                            .getOrElse { listOf(SelfTest.Item("连接", true, false, it.message ?: "检测失败")) }
+                            .map { it.copy(name = "${cfg.tvAddress} · ${it.name}") }
+                    }
+                    runOnUiThread {
+                        selfTesting = false
+                        selfTest = results
+                        render()
+                    }
+                }
+            }.show()
+    }
+
+    private fun importTvFiles() {
+        if (selfTesting) return
+        toast("正在扫描电视的 USB 盘和共享视频目录")
+        val cfg = store.config()
+        selfTesting = true
+        Ctl.bg {
+            val result = runCatching { TvLocalMedia.list(cfg, store) }
+            runOnUiThread {
+                selfTesting = false
+                result.onFailure { toast(it.message ?: "读取电视文件失败") }
+                val files = result.getOrNull() ?: return@runOnUiThread
+                if (files.isEmpty()) {
+                    toast("未找到可读取的视频。请确认电视文件管理器能打开 USB 盘，再重试")
+                    return@runOnUiThread
+                }
+                val selected = BooleanArray(files.size)
+                AlertDialog.Builder(this).setTitle("选择要加入内容库的视频")
+                    .setMultiChoiceItems(files.map { it.title }.toTypedArray(), selected) { _, index, checked ->
+                        selected[index] = checked
+                    }
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("导入") { _, _ ->
+                        files.filterIndexed { index, _ -> selected[index] }.forEach { store.upsert(it) }
+                        render()
+                    }.show()
+            }
+        }
+    }
+
     private fun showDiagnosticsDialog() {
         val events = store.traces(150)
         val body = TextView(this).apply {
@@ -1285,7 +1586,15 @@ class MainActivity : Activity() {
     private fun diagnosticTarget(item: LibItem): String = when (item.kind) {
         ItemKind.LIVE -> "直播 #" + (item.roomId ?: 0) + " · " + item.title
         ItemKind.VIDEO -> "视频 · " + item.title + " · " + (item.bvid ?: "无 BV")
-        ItemKind.SERIES -> "合集 · " + item.title + " · " + item.bvids.size + " 集"
+        ItemKind.SERIES -> "合集 · " + item.title + " · " + item.episodeCount + " 集"
+    }
+
+    private fun openBackgroundSettings() {
+        toast("请允许后台运行、自启动，并将电池策略设为不限制")
+        runCatching {
+            startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                android.net.Uri.parse("package:" + packageName)))
+        }.onFailure { toast("无法打开系统设置，请从手机设置进入本应用的权限页面") }
     }
 
     private fun exportDiag() {
@@ -1300,6 +1609,33 @@ class MainActivity : Activity() {
         sb.append("SDK：").append(Build.VERSION.SDK_INT).append("\n")
         sb.append("本机 IP：").append(LanAddress.localIpv4()).append("\n")
         sb.append("代理端口：").append(Ctl.proxyPort).append("\n")
+        sb.append("构建标识：alpha.13-field-20261212-usb-schedule-import\n")
+        sb.append("电脑解析服务配置：").append(
+            if (store.playback.webVideoEndpoint.isBlank()) "未配置"
+            else if (runCatching { WebVideo.target(store.playback.webVideoEndpoint, "https://youtu.be/example") }.isSuccess)
+                "地址格式有效（连通性未验证）" else "地址格式无效"
+        ).append("\n")
+        runCatching {
+            val cm = getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+            val network = cm.activeNetwork
+            val caps = cm.getNetworkCapabilities(network)
+            sb.append("默认网络：").append(caps).append("\n")
+            sb.append("默认网络路由：").append(cm.getLinkProperties(network)).append("\n")
+            val interfaces = java.util.Collections.list(java.net.NetworkInterface.getNetworkInterfaces())
+            interfaces.filter { it.isUp && !it.isLoopback }.forEach { iface ->
+                val addresses = java.util.Collections.list(iface.inetAddresses)
+                    .filterIsInstance<java.net.Inet4Address>().map { it.hostAddress }
+                sb.append("网卡：").append(iface.name).append(" IPv4=").append(addresses).append("\n")
+            }
+        }.onFailure { sb.append("网络快照失败：").append(it.javaClass.simpleName).append("\n") }
+        val power = getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
+        sb.append("WiFi保活策略：HIGH_PERF；Android 14+ 由系统映射低延迟模式，息屏效果依赖系统策略\n")
+        sb.append("电池优化豁免：").append(power.isIgnoringBatteryOptimizations(packageName)).append("\n")
+        sb.append("交互屏幕：").append(power.isInteractive).append(" / 省电模式：").append(power.isPowerSaveMode).append("\n")
+        sb.append("时区：").append(java.util.TimeZone.getDefault().id).append("\n")
+        sb.append("定时任务：").append(store.schedules()).append("\n")
+        sb.append("开播监控：").append(store.monitors()).append("\n")
+        sb.append("最近任务执行：").append(store.runs()).append("\n")
         sb.append("状态：").append(Ctl.stateText()).append("\n")
         sb.append("媒体传输：").append(Ctl.mediaText.ifBlank { "未知" }).append("\n")
         sb.append("说明：接收/发送字节不等于电视已显示画面；首帧、缓冲、解码状态未知。\n")

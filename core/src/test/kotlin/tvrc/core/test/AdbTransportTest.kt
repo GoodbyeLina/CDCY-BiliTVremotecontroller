@@ -65,10 +65,10 @@ class AdbTransportTest {
         val first = t.shell("getprop ro.x", 100)
         assertFalse(first.ok)
         assertTrue(first.stderr.contains("timeout"))
-        assertEquals(1, fake.connectCalls, "超时不得触发重连")
+        assertEquals(1, fake.connectCalls, "超时本身不应自动重放命令")
 
         assertTrue(t.shell("getprop ro.ok").ok, "超时之后应能继续工作")
-        assertEquals(1, fake.connectCalls)
+        assertEquals(2, fake.connectCalls, "超时会丢弃不同步的旧连接，下一条命令重新握手")
     }
 
     /** 3. IO 断线 → 重连一次 → 同一条命令重试成功。 */

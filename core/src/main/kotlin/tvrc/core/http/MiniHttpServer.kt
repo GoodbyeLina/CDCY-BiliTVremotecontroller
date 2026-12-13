@@ -58,7 +58,8 @@ class MiniHttpServer(
     private val chunkSize: Int = 64 * 1024,
     private val onMediaEvent: (MediaTransferEvent) -> Unit = {},
     private val progressIntervalMs: Long = 15_000,
-    private val retryBackoffMs: Long = 250
+    private val retryBackoffMs: Long = 250,
+    private val resolveVideoPart: (String, Long?) -> String? = { bv, _ -> resolveVideo(bv) }
 ) : Closeable {
 
     private companion object {
@@ -234,6 +235,10 @@ class MiniHttpServer(
             respond(out, 400, "Bad Request", "text/plain; charset=utf-8", "missing or bad bvid\n".toByteArray(), headOnly)
             return
         }
+        if (req.query.containsKey("cid") && (req.query["cid"]?.toLongOrNull() ?: 0L) <= 0L) {
+            respond(out, 400, "Bad Request", "text/plain", "bad cid\n".toByteArray(), headOnly)
+            return
+        }
         val allowed = videoIds()
         if (allowed.isNotEmpty() && bvid !in allowed) {
             rejectedMedia(req, headOnly)
@@ -241,7 +246,8 @@ class MiniHttpServer(
             return
         }
         forwardTo(null, req, out, allowRange = true, allowMirror = true, headers = videoHeaders,
-            headOnly = headOnly, identity = bvid, resolver = { resolveVideo(bvid) })
+            headOnly = headOnly, identity = bvid + (req.query["cid"]?.let { ":" + it } ?: ""),
+            resolver = { resolveVideoPart(bvid, req.query["cid"]?.toLongOrNull()) })
     }
 
     private fun rejectedMedia(req: ParsedRequest, headOnly: Boolean) {
@@ -368,9 +374,33 @@ class MiniHttpServer(
                 if (!headOnly) {
                     val buf = ByteArray(chunkSize)
                     var remaining = if (limit >= 0) limit else Long.MAX_VALUE
+                    var resumeAttempts = 0
                     while (remaining > 0 && !stopped()) {
                         stage = MediaFailure.UPSTREAM_READ
-                        val n = resp.body.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+                        val n = try {
+                            val count = body!!.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+                            if (count < 0 && limit >= 0 && remaining > 0) throw java.io.EOFException("truncated media")
+                            count
+                        } catch (error: IOException) {
+                            if (!allowRange || limit < 0 || resumeAttempts >= 2 || stopped()) throw error
+                            val offset = (range?.start ?: 0L) + limit - remaining
+                            closeInput(body)
+                            body = null
+                            val resumed = fetch(currentTarget!!, upstreamHeaders + ("Range" to "bytes=$offset-"))
+                            val actualStart = resumed.headers["content-range"]?.substringAfter("bytes ")?.substringBefore("-")?.toLongOrNull()
+                            if (resumed.status != 206 || actualStart != offset) {
+                                resumed.body.close()
+                                throw IOException("upstream refused exact byte resume")
+                            }
+                            synchronized(resourceLock) {
+                                body = resumed.body
+                                activeInputs.add(resumed.body)
+                            }
+                            resumeAttempts++
+                            observation.attempt++
+                            observation.emit(MediaPhase.RETRY, MediaFailure.UPSTREAM_READ, error)
+                            continue
+                        }
                         if (n < 0) {
                             if (limit >= 0 && remaining > 0) throw java.io.EOFException("truncated media")
                             break
