@@ -101,6 +101,20 @@ class AdbTvControllerTest {
     }
 
     @Test
+    fun mediaCleanupOnlyRunsBetweenSuccessfulStopAndLaunch() {
+        var canStop = false
+        fake.respond({ it.startsWith("am force-stop") }) { if (canStop) ok() else fail("offline") }
+        val calls = mutableListOf<List<String>>()
+        val tv = AdbTvController(transport, onPlayerStoppedForLaunch = { calls.add(fake.commands.toList()) })
+        assertFalse(tv.launch("http://h/live?room=2").ok)
+        assertTrue(calls.isEmpty())
+        canStop = true
+        assertTrue(tv.launch("http://h/live?room=2").ok)
+        assertEquals(listOf(fake.commands.dropLast(1)), calls)
+        assertTrue(fake.commands.last().startsWith("am start"))
+    }
+
+    @Test
     fun stopFailurePreventsLaunchAndPreservesDetail() {
         fake.respond({ it == "am force-stop is.xyz.mpv" }) { fail("timeout stopping mpv") }
 

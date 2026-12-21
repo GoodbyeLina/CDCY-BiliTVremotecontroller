@@ -13,6 +13,15 @@ import tvrc.core.bili.HttpText
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class MultipartPlaybackTest {
+    // A queue installed by reflection also needs the active playback ticket.
+    private fun activateQueue(service: PlaybackService) {
+        val gate = PlaybackService::class.java.getDeclaredField("playbackRequests")
+            .apply { isAccessible = true }.get(service) as PlaybackRequestGate
+        PlaybackService::class.java.getDeclaredField("playlistGeneration")
+            .apply { isAccessible = true }.setLong(service, gate.next())
+        Ctl.onExplicitPlay()
+    }
+
     @Test
     fun pageNamesAndCidSurvivePersistenceAndScheduleLookup() {
         val http = object : HttpText {
@@ -132,6 +141,7 @@ class MultipartPlaybackTest {
             LibItem("v2", ItemKind.VIDEO, "Ep2", bvid = "BV1Jk1xzzE7U", durationMs = 180_000L)
         )
         field("playlistQueue").set(service, q)
+        activateQueue(service)
         field("playlistIndex").set(service, 0)
         field("lastDurationMs").set(service, 180_000L)
         field("lastPositionMs").set(service, 0L)
@@ -166,6 +176,7 @@ class MultipartPlaybackTest {
             LibItem("v2", ItemKind.VIDEO, "Ep2", bvid = "BV1Jk1xzzE7U", durationMs = 600_000L)
         )
         field("playlistQueue").set(service, q)
+        activateQueue(service)
         field("playlistIndex").set(service, 0)
         field("lastDurationMs").set(service, 600_000L)
         field("lastPositionMs").set(service, 120_000L)
@@ -218,6 +229,7 @@ class MultipartPlaybackTest {
             PlaybackService::class.java.getDeclaredField(name).apply { isAccessible = true }.set(service, value)
         }
         set("playlistQueue", listOf(LibItem("test", ItemKind.VIDEO, "Test", bvid = "BV1dW411e7Wd")))
+        activateQueue(service)
         set("playlistLaunchAt", System.currentTimeMillis() - 600_000L)
         set("playlistSawPlaying", sawPlaying)
         val probe = PlaybackService::class.java.getDeclaredMethod("maybeAdvancePlaylist", TvStatus::class.java, Boolean::class.javaPrimitiveType).apply { isAccessible = true }

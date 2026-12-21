@@ -5,9 +5,11 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.CheckBox
+import android.widget.Switch
 import android.widget.TextView
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -72,6 +74,41 @@ class ScheduleOrderUiTest {
         val saved = Ctl.store!!.schedules().single()
         val order = saved.allItemIds.map { Ctl.store!!.item(it)!!.title }
         assertEquals(listOf("视频丙", "视频甲", "视频乙"), order)
+    }
+
+    @Test
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    fun sameTimeSchedulesCanBeSwitchedIndependentlyOnNarrowScreens() {
+        val longTitle = "长标题视频".repeat(80)
+        val store = Ctl.store!!
+        store.upsert(LibItem(id = "", kind = ItemKind.VIDEO, title = longTitle, bvid = "BV1xx411c7mG"))
+        val titles = listOf("视频甲", longTitle, "视频丙")
+        for (title in titles) {
+            tap("新建")
+            val pick = latestDialog()
+            checkBox(pick, title).performClick()
+            clickPositive(pick)
+            clickPositive(latestDialog())
+        }
+
+        fun toggle(index: Int, expected: List<Boolean>) {
+            val root = activity.findViewById<View>(android.R.id.content).findViewWithTag<View>("screenRoot")
+            root.measure(View.MeasureSpec.makeMeasureSpec(activity.dp(320), View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(activity.dp(640), View.MeasureSpec.EXACTLY))
+            root.layout(0, 0, root.measuredWidth, root.measuredHeight)
+            val title = descendants(root).filterIsInstance<TextView>().single { it.text == titles[index] }
+            val row = title.parent.parent as ViewGroup
+            val switch = descendants(row).filterIsInstance<Switch>().single()
+            assertTrue("节目单 ${index + 1} 的开关被挤出卡片",
+                switch.width >= activity.dp(48) && switch.right <= row.width)
+            switch.performClick()
+            idle()
+            assertEquals(expected, Store(activity).schedules().map { it.enabled })
+        }
+        toggle(1, listOf(true, false, true))
+        toggle(2, listOf(true, false, false))
+        toggle(0, listOf(false, false, false))
+        toggle(1, listOf(false, true, false))
     }
 
     private fun upChips(dialog: AlertDialog): List<TextView> =

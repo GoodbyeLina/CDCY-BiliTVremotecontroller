@@ -46,4 +46,30 @@ class ScheduleOrderPersistenceTest {
         store.setScheduleItems(id, emptyList())
         assertEquals(listOf("a", "b"), Store(ctx).schedules().single().allItemIds)
     }
+    @Test
+    fun legacySchedulesKeepTheirRepeatSettings() {
+        val old = ScheduleItem("", "a", "节目", 8, 0, emptySet(), enabled = false)
+        for (days in listOf(emptySet<Int>(), setOf(1, 4))) {
+            val json = old.copy(days = days).toJson().apply { remove("once") }
+            val loaded = ScheduleItem.fromJson(json)
+            assertEquals(days.ifEmpty { (1..7).toSet() }, loaded.days)
+            assertEquals(false, loaded.enabled)
+        }
+    }
+
+    @Test
+    fun onlySingleRunDisablesAfterTriggerAndRestart() {
+        val ctx = RuntimeEnvironment.getApplication()
+        val store = Store(ctx)
+        for (days in listOf(emptySet<Int>(), setOf(2, 5), (1..7).toSet())) {
+            store.addSchedule(ScheduleItem("", "a", "节目", 8, 0, days))
+            val before = Store(ctx).schedules().single()
+            assertEquals(days, before.days)
+            store.markScheduleRun(before.id, "2026-12-15 08:00")
+            val after = Store(ctx).schedules().single()
+            assertEquals(days.isNotEmpty(), after.enabled)
+            assertEquals("2026-12-15 08:00", after.lastRunKey)
+            store.removeSchedule(before.id)
+        }
+    }
 }

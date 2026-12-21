@@ -121,6 +121,26 @@ class ImportUiTest {
         assertEquals(replacement, input().text.toString())
     }
 
+    @Test
+    fun legacyWebLinksRemainCopyableAndAreExcludedFromPlayback() {
+        val saved = LibItem("web-1", ItemKind.VIDEO, "原网页", sourceUrl = "https://youtu.be/example")
+        val direct = LibItem("web-2", ItemKind.VIDEO, "视频", sourceUrl = "https://example.org/a.mp4")
+        val store = Ctl.store!!
+        store.upsert(saved)
+        store.playback.saveQueue(listOf(saved, direct), false, "manual")
+        val prefs = activity.getSharedPreferences("playback", Context.MODE_PRIVATE)
+        prefs.edit().putString("webVideoEndpoint", "obsolete").commit()
+        val reloaded = Store(activity)
+        assertEquals(listOf(direct.id), reloaded.playback.queue().map { it.id })
+        assertFalse(prefs.contains("webVideoEndpoint"))
+        assertTrue(reloaded.item(saved.id)!!.playableItems().isEmpty())
+        tap("设备")
+        assertFalse(descendants(root()).filterIsInstance<TextView>().any { it.text.contains("电脑解析") })
+        tap("内容库")
+        tap("复制链接")
+        assertEquals(saved.sourceUrl, clipboard().primaryClip!!.getItemAt(0).text.toString())
+    }
+
     private fun refresh() {
         Ctl.onStatusChanged(8100, alive = false, playing = false)
         shadowOf(Looper.getMainLooper()).idle()

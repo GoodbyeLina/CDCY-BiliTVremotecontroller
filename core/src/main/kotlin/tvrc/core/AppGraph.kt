@@ -259,6 +259,11 @@ class AppGraph(
 
     fun invalidateLiveUrl(room: Long) { liveCache.remove(room) }
 
+    /** Reuse the exact stream checked before interrupting the previous broadcast. */
+    fun primeLiveStream(stream: tvrc.core.bili.FlvStream) {
+        liveCache[stream.roomId] = CachedUrl(stream.url, clock.nowMs() + LIVE_URL_TTL_MS)
+    }
+
     private fun hostOf(url: String): String =
         runCatching { java.net.URI(url).host ?: "?" }.getOrDefault("?")
 

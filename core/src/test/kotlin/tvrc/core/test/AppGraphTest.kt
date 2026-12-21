@@ -118,6 +118,27 @@ class AppGraphTest {
     }
 
     @Test
+    fun liveHandoffUsesCheckedStreamWithoutResolvingItAgain() {
+        val upstream = FakeUpstream()
+            .route("http://up.example/live.flv", 200, emptyMap(), "FLV-A".toByteArray())
+            .route("http://up.example/checked.flv", 200, emptyMap(), "FLV-B".toByteArray())
+        val g = newGraph(config = cfg(listOf(11L)), upstream = upstream,
+            liveApi = FakeLiveApi(failRooms = setOf(22L)))
+        val port = g.start()
+        try {
+            assertTrue(http(port, "/live?room=11").second.endsWith("FLV-A"))
+            g.primeLiveStream(FlvStream(22, "http://up.example/checked.flv", "up.example"))
+            assertEquals(400, http(port, "/live?room=22").first)
+            assertTrue(http(port, "/live?room=11").second.endsWith("FLV-A"))
+            val target = "http://127.0.0.1:$port/live?room=22"
+            g.engine.start(tvrc.core.Session(rooms = listOf(target), mode = tvrc.core.Mode.SINGLE))
+            assertTrue(http(port, "/live?room=22").second.endsWith("FLV-B"))
+        } finally {
+            g.close()
+        }
+    }
+
+    @Test
     fun watchdogDoesNotRestartWithoutReliablePlaybackProgress() {
         val clock = VirtualClock(1000L)
         val sched = VirtualScheduler(clock)

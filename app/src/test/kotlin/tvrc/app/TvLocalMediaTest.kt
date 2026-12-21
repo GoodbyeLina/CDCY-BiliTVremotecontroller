@@ -21,6 +21,15 @@ class TvLocalMediaTest {
     }
 
     @Test
+    fun vendorUsbMountsAndSpacesSurviveScan() {
+        val path = "/mnt/sda1/./中文 视频.MKV"
+        val records = listOf("VOLUME:public:8,1 mounted 1234", path, path, "/mnt/USB1/a.mp4",
+            "/mnt/usb_storage/b.mov", "/mnt/sda1/../private.mp4", "/mnt/sda1/truncated.mp4")
+        assertEquals(listOf("/mnt/sda1/中文 视频.MKV", "/mnt/USB1/a.mp4", "/mnt/usb_storage/b.mov"),
+            TvLocalMedia.videoPaths(records.joinToString("\u0000")))
+    }
+
+    @Test
     fun rejectsUnexpectedPathsAndAnotherTv() {
         assertNull(TvLocalMedia.playbackUrl(source("/storage/emulated/0/Private/movie.mp4"), tv))
         assertNull(TvLocalMedia.playbackUrl(source("/storage/AB12-CDEF/../movie.mp4"), tv))

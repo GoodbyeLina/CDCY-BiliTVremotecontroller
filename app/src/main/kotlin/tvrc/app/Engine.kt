@@ -29,6 +29,7 @@ import tvrc.core.adb.AdbTransport
 import tvrc.core.adb.DadbClient
 import tvrc.core.adb.ShellResult
 import tvrc.core.bili.BiliLiveApi
+import tvrc.core.bili.FlvStream
 import tvrc.core.bili.RealBiliLiveApi
 import tvrc.core.bili.RealVideoUrlResolver
 import tvrc.core.bili.VideoTargets
@@ -93,6 +94,9 @@ object Ctl {
 
     @Volatile
     var service: PlaybackService? = null
+
+    @Volatile
+    var activityVisible: Boolean = false
 
     @Volatile
     var state: PlaybackState = PlaybackState.Idle(0L, IdleReason.NEVER_STARTED)
@@ -319,25 +323,20 @@ class LinkImporter(
     private val expander: tvrc.core.bili.SourceExpander,
     private val liveApi: BiliLiveApi,
     private val archive: tvrc.core.bili.BiliArchiveApi,
-    private val viewApi: ViewInfoApi,
-    private val webVideoEndpoint: String = ""
+    private val viewApi: ViewInfoApi
 ) {
 
     fun import(raw: String): ImportOutcome {
         val url = tvrc.core.bili.ShareText.extractUrls(raw).firstOrNull()
-        val site = url?.let(WebVideo::site)
         val direct = url?.let(WebVideo::directMedia)
-        if (url != null && (site != null || direct != null)) {
+        if (url != null && direct != null) {
             val id = java.util.UUID.nameUUIDFromBytes(url.toByteArray(Charsets.UTF_8))
-            val title = if (direct != null) direct.path.substringAfterLast('/').ifBlank { direct.host }
-                else runCatching { WebVideo.title(webVideoEndpoint, url) }.getOrNull()
-            val subtitle = when {
-                direct != null -> "视频直链"
-                title != null -> "通过电脑解析服务播放"
-                else -> "待解析标题 · 配置电脑解析服务后可重新导入"
-            }
-            return ImportOutcome.Ok(listOf(LibItem("web-$id", ItemKind.VIDEO, title.orEmpty(),
-                subtitle = subtitle, sourceUrl = url)), if (title == null) "链接已保存，等待解析标题" else "已导入视频")
+            val title = direct.path.substringAfterLast('/').ifBlank { direct.host }
+            return ImportOutcome.Ok(listOf(LibItem("web-$id", ItemKind.VIDEO, title,
+                subtitle = "视频直链", sourceUrl = url)), "已导入视频")
+        }
+        if (url != null && WebVideo.site(url) != null) {
+            return ImportOutcome.Fail("暂不支持播放此网页，请提供视频直链")
         }
         val exp = expander.expand(raw)
         val src = exp.source
@@ -557,6 +556,9 @@ class PlaybackService : Service() {
     private var tv: TvController? = null
     private var handler: Handler? = null
     private val io = Executors.newFixedThreadPool(3)
+    private val mediaTraceWriter = PlaybackTraceWriter()
+    @Volatile private var mediaEnvironment = "手机前后台与屏幕状态尚未采样"
+    @Volatile private var mediaGraphToken: Any? = null
     /** 播放期间保活：息屏后不让 CPU 休眠，也不让 Wi-Fi 降速，避免投屏卡顿。 */
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -587,7 +589,10 @@ class PlaybackService : Service() {
     private var playlistSawMediaSession = false
     @Volatile
     private var playlistObservedPosition = false
-    @Volatile private var playlistMediaFailed = false
+    private data class VideoFailure(val generation: Long, val requestId: Long)
+    @Volatile private var videoFailure: VideoFailure? = null
+    @Volatile private var videoRecoveryExhausted = false
+    private var videoStoppedSamples = 0
     @Volatile
     private var playlistNotPlaying = 0
 
@@ -649,6 +654,8 @@ class PlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        playbackRequests.next()
+        activeLive = null
         handler?.removeCallbacksAndMessages(null)
         handler = null
         runCatching { graph?.close() }
@@ -657,6 +664,8 @@ class PlaybackService : Service() {
         runCatching { transport?.close() }
         transport = null
         releasePlaybackLocks(force = true)
+        mediaGraphToken = null
+        mediaTraceWriter.close()
         io.shutdownNow()
         if (Ctl.service === this) Ctl.service = null
         super.onDestroy()
@@ -700,9 +709,6 @@ class PlaybackService : Service() {
     // ---- 播放 ----
 
     private fun playItem(itemId: String, reason: String) {
-        val requestTicket = playbackRequests.next()
-        if (reason == "manual") store.playback.stopped = false
-        clearPlaylist("手动播放其他内容")
         val item = store.item(itemId)
         if (item == null) {
             Ctl.say("内容库里找不到这条（可能已删除）")
@@ -713,6 +719,13 @@ class PlaybackService : Service() {
             )
             return
         }
+        if (item.isWebPage) {
+            Ctl.say("暂不支持播放此网页")
+            return
+        }
+        val requestTicket = playbackRequests.next()
+        if (reason == "manual") store.playback.stopped = false
+        clearPlaylist("手动播放其他内容")
         if (item.kind != ItemKind.LIVE) {
             if (reason == "manual") Ctl.onExplicitPlay()
             startPlaylist(listOf(item.id), reason, requestTicket)
@@ -724,6 +737,11 @@ class PlaybackService : Service() {
     }
 
     private fun playRoom(roomId: Long, reason: String) {
+        if (reason == "monitor") {
+            val ticket = playbackRequests.snapshot()
+            Ctl.bg { prepareGrab(roomId, ticket, automatic = false) }
+            return
+        }
         if (reason == "manual") store.playback.stopped = false
         activeVideo = null
         store.playback.clearQueue()
@@ -748,6 +766,7 @@ class PlaybackService : Service() {
         var skippedEmpty = 0
         for (id in itemIds) {
             val item = store.item(id) ?: continue
+            if (item.isWebPage) continue
             if (item.isCollection) {
                 val parts = item.playableItems()
                 if (parts.isEmpty()) skippedEmpty++ else queue.addAll(parts)
@@ -779,6 +798,7 @@ class PlaybackService : Service() {
         playlistReason = reason
         playlistRepeat = repeat
         incompleteRetries = 0
+        videoRecoveryExhausted = false
         playlistSawPlaying = false
         playlistSawMediaSession = false
         playlistObservedPosition = false
@@ -802,7 +822,9 @@ class PlaybackService : Service() {
         store.playback.saveQueue(remainingQueue.take(200), playlistRepeat, playlistReason)
         lastPositionMs = store.playback.position(item)
         lastDurationMs = item.durationMs
-        playlistMediaFailed = false
+        latestMediaRequest = -1L
+        videoFailure = null
+        videoStoppedSamples = 0
         playlistLaunchAt = System.currentTimeMillis()
         playlistSawPlaying = false
         playlistSawMediaSession = false
@@ -817,7 +839,24 @@ class PlaybackService : Service() {
      * 暂停（state=2）、缓冲（state=6）不算结束，避免用户按暂停时被自动跳过。
      */
     private fun maybeAdvancePlaylist(status: TvStatus, connected: Boolean) {
-        if (playlistQueue.isEmpty() || !connected || playlistMediaFailed) return
+        if (playlistQueue.isEmpty() || videoRecoveryExhausted) return
+        if (!connected || !playbackRequests.isCurrent(playlistGeneration) || Ctl.userStopped || store.playback.stopped) {
+            videoStoppedSamples = 0
+            return
+        }
+        val failure = videoFailure
+        if (failure != null && failure.generation == playlistGeneration && failure.requestId == latestMediaRequest) {
+            val stopped = VideoRelayRecovery.mayCountStoppedSample(
+                connected, status, playbackRequests.isCurrent(failure.generation), Ctl.userStopped,
+                store.playback.autoResume, lastPositionMs.takeIf { it > 0L }
+            )
+            videoStoppedSamples = if (stopped) videoStoppedSamples + 1 else 0
+            if (videoStoppedSamples >= VideoRelayRecovery.CONFIRMATIONS && failure == videoFailure &&
+                failure.requestId == latestMediaRequest) retryCurrentVideo("媒体连接已失败，电视恢复可达且播放器未运行")
+            // Never mark a broken stream as finished and skip it.
+            return
+        }
+        videoStoppedSamples = 0
         val now = System.currentTimeMillis()
         if (status.playing) {
             playlistSawPlaying = true
@@ -854,18 +893,25 @@ class PlaybackService : Service() {
                 lastDurationMs > 0L &&
                 lastPositionMs + 20_000L < lastDurationMs
             if (premature) {
-                if (++incompleteRetries <= 3) {
-                    store.log("resume", "视频提前中断，从断点恢复（第 $incompleteRetries 次）")
-                    launchPlaylistItem()
-                } else {
-                    playlistMediaFailed = true
-                    Ctl.say("视频连续中断，已保留断点，请检查电视后重新播放")
-                }
+                retryCurrentVideo("视频在已确认的播放进度处提前结束")
             } else {
                 incompleteRetries = 0
                 advancePlaylist("播放结束")
             }
         }
+    }
+
+    private fun retryCurrentVideo(reason: String) {
+        if (!playbackRequests.isCurrent(playlistGeneration) || Ctl.userStopped || store.playback.stopped) return
+        if (incompleteRetries >= VideoRelayRecovery.MAX_RETRIES) {
+            videoRecoveryExhausted = true
+            store.trace("恢复", "视频中断", TraceStatus.WARNING, "停止自动重试，已保留视频和断点", reason)
+            Ctl.say("视频连续中断，已保留断点，请检查电视后重新播放")
+            return
+        }
+        ++incompleteRetries
+        store.trace("恢复", "视频中断", TraceStatus.WARNING, "从断点尝试续播（第 $incompleteRetries 次）", reason)
+        launchPlaylistItem()
     }
 
     private fun advancePlaylist(why: String) {
@@ -899,20 +945,22 @@ class PlaybackService : Service() {
         playlistQueue = emptyList()
         playlistGeneration = -1L
         playlistIndex = 0
+        latestMediaRequest = -1L
+        videoFailure = null
+        videoStoppedSamples = 0
         playlistSawPlaying = false
         playlistSawMediaSession = false
         playlistObservedPosition = false
         playlistNotPlaying = 0
     }
 
-    private fun startItem(item: LibItem, reason: String, ticket: Long) {
+    private fun startItem(item: LibItem, reason: String, ticket: Long, prepared: FlvStream? = null) {
         if (!playbackRequests.isCurrent(ticket)) return
         val startedAt = System.currentTimeMillis()
         store.trace(
             "播放", "请求", TraceStatus.INFO, reasonLabel(reason) + "播放请求已收到",
             diagnosticItem(item)
         )
-        currentPlaybackStartedAt = startedAt
         val cfg = store.config()
         if (cfg.tvHost.isBlank()) {
             Ctl.say("还没填电视地址：先去「设备」页做完向导")
@@ -924,7 +972,7 @@ class PlaybackService : Service() {
             return
         }
         val session = try {
-            buildSession(item, cfg)
+            buildSession(item, cfg, prepared)
         } catch (e: Exception) {
             if (!playbackRequests.isCurrent(ticket)) return
             Ctl.say(e.message ?: "内容不可播放")
@@ -937,13 +985,6 @@ class PlaybackService : Service() {
             return
         }
         if (session == null) return
-        val note = when (reason) {
-            "schedule" -> "节目单"
-            "monitor" -> "开播抢播"
-        "fallback" -> "默认连续播放"
-            else -> "手动"
-        }
-        store.log("play", note + "播放：" + item.title)
         store.trace(
             "播放", "会话创建", TraceStatus.SUCCESS, "播放会话已创建",
             diagnosticItem(item) + "\n模式：" + session.mode +
@@ -957,6 +998,17 @@ class PlaybackService : Service() {
             store.trace("播放", "取消过期请求", TraceStatus.INFO, "较早的准备结果已取消，不再拉起电视")
             return
         }
+        currentPlaybackStartedAt = startedAt
+        if (reason == "monitor") {
+            Ctl.onExplicitPlay()
+            store.playback.stopped = false
+            clearPlaylist("开播监控抢播")
+        }
+        activeLive = item.roomId?.takeIf { item.kind == ItemKind.LIVE }?.let {
+            if (reason != "recovery") liveRecoveryCount = 0
+            LivePlayback(it, ticket, System.currentTimeMillis())
+        }
+        store.log("play", reasonLabel(reason) + "播放请求：" + item.title)
         activeVideo = item.takeIf { it.kind == ItemKind.VIDEO }
         if (item.kind == ItemKind.LIVE) store.playback.clearQueue()
         Ctl.onPlaying(item.title)
@@ -966,13 +1018,13 @@ class PlaybackService : Service() {
             "代理端口：" + (if (cfg.port > 0) cfg.port else 8100) +
                 "，本机地址：" + cfg.publicHost.ifBlank { LanAddress.localIpv4() }
         )
-        playSession(session)
+        playSession(session, prepared)
         updateNotification(Ctl.stateText() + " · " + item.title)
         }
     }
 
     /** 直播先查开播状态（R-02：未开播要给明确提示，不能拉起一个死流）。 */
-    private fun buildSession(item: LibItem, cfg: AppConfig): Session? {
+    private fun buildSession(item: LibItem, cfg: AppConfig, prepared: FlvStream? = null): Session? {
         val host = cfg.publicHost.ifBlank { LanAddress.localIpv4() }
         val port = if (cfg.port > 0) cfg.port else 8100
         return when (item.kind) {
@@ -982,6 +1034,12 @@ class PlaybackService : Service() {
                     store.trace("播放", "直播检查", TraceStatus.ERROR, "直播条目没有房间号", diagnosticItem(item))
                     return null
                 }
+                val session = Session(
+                    rooms = listOf("http://$host:$port/live?room=$roomId"),
+                    switchSeconds = tvrc.core.MAX_SWITCH_SECONDS,
+                    mode = Mode.SINGLE
+                )
+                if (prepared?.roomId == roomId) return session
                 val infoResult = runCatching { liveApi().roomInfo(roomId) }
                 val info = infoResult.getOrNull()
                 if (infoResult.isFailure) {
@@ -1005,11 +1063,7 @@ class PlaybackService : Service() {
                             (if (info.online > 0) "\n人气：" + info.online else "")
                     )
                 }
-                Session(
-                    rooms = listOf("http://" + host + ":" + port + "/live?room=" + roomId),
-                    switchSeconds = tvrc.core.MAX_SWITCH_SECONDS,
-                    mode = Mode.SINGLE
-                )
+                session
             }
 
             ItemKind.VIDEO -> {
@@ -1022,10 +1076,6 @@ class PlaybackService : Service() {
                 }
                 if (item.bvid == null && WebVideo.directMedia(item.sourceUrl) != null) {
                     return Session(videos = listOf(item.sourceUrl),
-                        switchSeconds = tvrc.core.MAX_SWITCH_SECONDS, mode = Mode.VIDEO)
-                }
-                if (item.bvid == null && WebVideo.site(item.sourceUrl) != null) {
-                    return Session(videos = listOf(WebVideo.target(store.playback.webVideoEndpoint, item.sourceUrl)),
                         switchSeconds = tvrc.core.MAX_SWITCH_SECONDS, mode = Mode.VIDEO)
                 }
                 val bvid = item.bvid ?: run {
@@ -1059,11 +1109,12 @@ class PlaybackService : Service() {
         }
     }
 
-    private fun playSession(session: Session) {
+    private fun playSession(session: Session, prepared: FlvStream?) {
         val cfg = store.config()
         acquirePlaybackLocks()
         if (!startedGraph || graph == null) {
             val g = buildGraph(cfg, session)
+            prepared?.let(g::primeLiveStream)
             graph = g
             startedGraph = true
             val bound = runCatching { g.start() }.getOrElse { e ->
@@ -1084,7 +1135,7 @@ class PlaybackService : Service() {
                     cfg.publicHost.ifBlank { LanAddress.localIpv4() }
             )
         } else {
-            graph?.server?.cancelMediaRequests()
+            prepared?.let { graph?.primeLiveStream(it) }
             graph?.engine?.start(session)
         }
     }
@@ -1103,6 +1154,10 @@ class PlaybackService : Service() {
             mpvPackage = cfg.mpvPkg,
             mpvComponent = cfg.mpvActivity,
             mediaSession = AdbMediaSessionSource(t),
+            onPlayerStoppedForLaunch = {
+                // 唤醒或停止命令失败时，原直播连接仍然可用。
+                if (transport === t) graph?.server?.cancelMediaRequests()
+            },
             resumePosition = { target ->
                 activeVideo?.takeIf { item ->
                     val bv = item.bvid ?: return@takeIf false
@@ -1119,6 +1174,7 @@ class PlaybackService : Service() {
             publicHost = cfg.publicHost.ifBlank { LanAddress.localIpv4() }
         )
         val http = UrlConnectionHttpText()
+        val mediaToken = Any().also { mediaGraphToken = it }
         return AppGraph(
             config = effective,
             tv = controller,
@@ -1130,7 +1186,7 @@ class PlaybackService : Service() {
                 Ctl.onState(s)
                 tracePlaybackState(s)
             },
-            onMediaEvent = { event -> traceMedia(event) },
+            onMediaEvent = { event -> traceMedia(event, mediaToken) },
             onMessage = { code, text ->
                 store.trace("恢复", code, TraceStatus.WARNING, text)
                 Ctl.say(text)
@@ -1201,6 +1257,7 @@ class PlaybackService : Service() {
 
     private fun stopPlayback() {
         val stopTicket = playbackRequests.next() // no main-thread wait on a slow ADB launch
+        activeLive = null
         store.playback.stopped = true
         Ctl.onUserStopped()
         clearPlaylist("用户停止")
@@ -1221,38 +1278,51 @@ class PlaybackService : Service() {
     private var liveRecoveryWindow = 0L
     private var liveRecoveryCount = 0
 
-    private fun recoverLive(target: String) {
-        val generation = playbackRequests.snapshot()
-        val failedRequest = latestMediaRequest
-        val room = runCatching { tvrc.core.http.HttpParsing.parseQuery(java.net.URI(target).rawQuery.orEmpty())["room"]?.toLongOrNull() }.getOrNull() ?: return
-        synchronized(playbackCommit) {
-            val now = System.currentTimeMillis()
-            if (now - liveRecoveryWindow > 600_000L) { liveRecoveryWindow = now; liveRecoveryCount = 0 }
-            if (liveRecoveryCount >= 3) {
-                store.trace("恢复", "直播断流", TraceStatus.ERROR, "直播恢复已达 3 次上限，请检查网络后手动重试")
-                return
+    @Volatile private var activeLive: LivePlayback? = null
+
+    private fun checkedStream(room: Long): FlvStream {
+        val api = liveApi()
+        check(api.roomInfo(room).live) { "未开播" }
+        return checkLiveStream(api.flvStream(room), HttpUrlConnectionFetcher(emptyMap(), tvrc.core.http.TlsPolicy.NONE))
+    }
+
+    private fun recoverLive(live: LivePlayback, reason: String) {
+        val request = live.request
+        fun current() = activeLive === live && playbackRequests.isCurrent(live.ticket) &&
+            live.request == request && live.recoveryAllowed && Ctl.state is PlaybackState.Playing &&
+            !Ctl.userStopped && !store.playback.stopped
+        val now = System.currentTimeMillis()
+        if (now - liveRecoveryWindow > 600_000L) { liveRecoveryWindow = now; liveRecoveryCount = 0 }
+        if (liveRecoveryCount >= 3) {
+            if (liveRecoveryCount == 3) {
+                liveRecoveryCount++
+                store.log("live", "房间 ${live.room} 已达 10 分钟内 3 次恢复上限")
             }
-            liveRecoveryCount++
+            return
         }
+        val count = ++liveRecoveryCount
         Ctl.bg {
-            Thread.sleep(2_000L)
-            if (!playbackRequests.isCurrent(generation) || latestMediaRequest != failedRequest) return@bg
-            val info = runCatching { liveApi().roomInfo(room) }.getOrNull()
-            if (info?.live != true) return@bg
+            if (!current()) return@bg
+            store.log("live", "房间 ${live.room} 直播中断 $reason，检查恢复 $count/3，$mediaEnvironment")
+            val stream = runCatching { checkedStream(live.room) }.getOrElse {
+                store.trace("恢复", "直播断流", TraceStatus.WARNING, "直播源尚未就绪，未重新拉起",
+                    "房间 ${live.room}，第 $count/3 次，${it.javaClass.simpleName}")
+                return@bg
+            }
             synchronized(playbackCommit) {
-                if (Ctl.userStopped || !playbackRequests.isCurrent(generation) || latestMediaRequest != failedRequest) return@bg
-                val ticket = playbackRequests.nextIfCurrent(generation) ?: return@bg
-                store.trace("恢复", "直播断流", TraceStatus.WARNING, "直播仍在开播，重新连接播放器", "房间：" + room + "，恢复次数：" + liveRecoveryCount)
-                graph?.invalidateLiveUrl(room)
-                val item = LibItem(id = "", kind = ItemKind.LIVE, title = info.title, roomId = room)
-                startItem(item, "recovery", ticket)
+                if (!current() || Ctl.tvPlaying) return@bg
+                val ticket = playbackRequests.nextIfCurrent(live.ticket) ?: return@bg
+                val item = LibItem("", ItemKind.LIVE, Ctl.playingTitle, roomId = live.room)
+                startItem(item, "recovery", ticket, stream)
             }
         }
     }
 
-    private fun traceMedia(event: MediaTransferEvent) {
+    private fun traceMedia(event: MediaTransferEvent, graphToken: Any) {
+        if (graphToken !== mediaGraphToken) return
         val d = MediaDiagnostics.describe(event)
-        store.trace("媒体链路", d.action, d.status, d.summary, d.details, event.elapsedMs)
+        val env = mediaEnvironment
+        mediaTraceWriter.submit { store.trace("媒体链路", d.action, d.status, d.summary, d.details + "\n" + env, event.elapsedMs) }
         // Late EOF from an old socket is diagnostic evidence only, not a reason to relaunch.
         if (event.headOnly || Ctl.userStopped || Ctl.state is PlaybackState.Idle) return
         val state = Ctl.state
@@ -1271,22 +1341,37 @@ class PlaybackService : Service() {
             identity + ":" + tvrc.core.http.HttpParsing.parseQuery(java.net.URI(target).rawQuery.orEmpty())["cid"]
         } else identity
         if (partIdentity != event.mediaIdentity) return
-        if (event.phase == MediaPhase.REQUEST) latestMediaRequest = event.requestId
+        if (event.kind == tvrc.core.http.MediaKind.LIVE) {
+            val live = activeLive ?: return
+            if (!playbackRequests.isCurrent(live.ticket)) return
+            live.observe(event, System.currentTimeMillis())
+            if (live.request != event.requestId) return
+            if (event.phase in listOf(MediaPhase.FIRST_BYTE, MediaPhase.FAILURE, MediaPhase.END)) {
+                mediaTraceWriter.submit {
+                    store.log("live", "房间 ${live.room} ${event.phase} ${event.failure ?: ""}，$env")
+                }
+            }
+        }
+        if (event.phase == MediaPhase.REQUEST) {
+            latestMediaRequest = event.requestId
+            videoFailure = null
+        }
         if (event.requestId != latestMediaRequest) return
         if (event.phase == MediaPhase.FIRST_BYTE || event.phase == MediaPhase.PROGRESS) {
             if (event.kind == tvrc.core.http.MediaKind.VIDEO && playlistQueue.isNotEmpty()) {
                 playlistSawPlaying = true
-                playlistMediaFailed = false
+                videoFailure = null
             }
         }
         if (event.kind == tvrc.core.http.MediaKind.VIDEO && event.phase == MediaPhase.FAILURE &&
             event.failure !in listOf(MediaFailure.CLIENT_WRITE, MediaFailure.SERVER_CLOSED) && playlistQueue.isNotEmpty()) {
-            playlistMediaFailed = true
-            store.trace("节目单", "传输失败", TraceStatus.ERROR, "当前视频传输失败，保留队列等待重试", "不会标记为播放完成")
-        }
-        if (event.kind == tvrc.core.http.MediaKind.LIVE && event.phase in listOf(MediaPhase.FAILURE, MediaPhase.END) &&
-            event.failure !in listOf(MediaFailure.CLIENT_WRITE, MediaFailure.SERVER_CLOSED)) {
-            recoverLive(target)
+            val generation = playlistGeneration
+            if (playbackRequests.isCurrent(generation)) {
+                videoFailure = VideoFailure(generation, event.requestId)
+                mediaTraceWriter.submit {
+                    store.trace("播放", "传输中断", TraceStatus.WARNING, "保留当前视频和断点", "确认电视重新在线且播放器未运行后才尝试续播。\n" + env)
+                }
+            }
         }
         if (event.phase in listOf(MediaPhase.FAILURE, MediaPhase.RETRY, MediaPhase.FIRST_BYTE, MediaPhase.PROGRESS, MediaPhase.END)) {
             if (event.failure !in listOf(MediaFailure.CLIENT_WRITE, MediaFailure.SERVER_CLOSED)) {
@@ -1312,12 +1397,24 @@ class PlaybackService : Service() {
         if (signature == lastNetworkSignature) return
         lastNetworkSignature = signature
         store.trace("网络", "连接变化", if (signature.startsWith("无")) TraceStatus.WARNING else TraceStatus.INFO,
-            signature, "被动采样，不是延迟或丢包检测；切换网络后若电视无法播放，请确认同一局域网并检查手机代理地址。不会自动重开视频。")
+            signature, "被动采样，不是延迟或丢包检测；切换网络后若电视无法播放，请检查电视能否访问手机代理地址。不会自动重开视频。")
     }
 
     // ---- 周期任务：探针 + 节目单 + 开播监控 ----
 
     private fun tick() {
+        if (activeLive != null || activeVideo != null || playlistQueue.isNotEmpty()) {
+            val power = getSystemService(PowerManager::class.java)
+            val env = "App 前台：${Ctl.activityVisible}；手机亮屏：${power?.isInteractive}；手机深度休眠：${power?.isDeviceIdleMode}"
+            if (env != mediaEnvironment) {
+                mediaEnvironment = env
+                val room = activeLive?.room
+                mediaTraceWriter.submit {
+                    store.trace("后台", "播放环境变化", TraceStatus.INFO, env)
+                    if (room != null) store.log("live", "房间 $room，$env")
+                }
+            }
+        }
         maybeAutomaticPlayback()
         if (Ctl.state is PlaybackState.Playing || store.schedules().any { it.enabled } || (store.monitorEnabled && store.monitors().any { it.enabled })) acquirePlaybackLocks()
         val now = System.currentTimeMillis()
@@ -1348,16 +1445,18 @@ class PlaybackService : Service() {
         val now = System.currentTimeMillis()
         if (automaticRunning || now < automaticNextAt || store.playback.stopped || Ctl.userStopped) return
         if (Ctl.state is PlaybackState.Error || Ctl.state is PlaybackState.Starting || Ctl.state is PlaybackState.Switching) return
-        if (playlistQueue.isNotEmpty() || activeVideo != null || (Ctl.state is PlaybackState.Playing && tvrc.core.Mode.SINGLE == (Ctl.state as PlaybackState.Playing).session.mode)) return
+        if (playlistQueue.isNotEmpty() || activeVideo != null || activeLive != null) return
         if (store.config().tvHost.isBlank()) return
+        val observed = playbackRequests.snapshot()
         automaticNextAt = now + 60_000L
         automaticRunning = true
         Ctl.bg {
             try {
-                if (store.playback.stopped || Ctl.userStopped || playlistQueue.isNotEmpty() || activeVideo != null) return@bg
+                if (store.playback.stopped || Ctl.userStopped || playlistQueue.isNotEmpty() ||
+                    activeVideo != null || activeLive != null) return@bg
                 val saved = if (store.playback.autoResume) store.playback.queue() else emptyList()
                 if (saved.isNotEmpty()) {
-                    val ticket = playbackRequests.next()
+                    val ticket = playbackRequests.nextIfCurrent(observed) ?: return@bg
                     playlistQueue = saved
                     playlistIndex = 0
                     playlistRepeat = store.playback.repeat()
@@ -1366,19 +1465,20 @@ class PlaybackService : Service() {
                     launchPlaylistItem(ticket)
                 } else {
                     if (store.playback.randomFavorites) {
-                        val favorites = store.items().filter { it.favorite }
+                        val favorites = store.items().filter { it.favorite && !it.isWebPage }
                             .flatMap { if (it.isCollection) it.playableItems() else listOf(it) }
                             .filter { it.kind == ItemKind.VIDEO && !it.isCollection }
                         val selected = favorites.randomOrNull()
                         if (selected != null) {
+                            val ticket = playbackRequests.nextIfCurrent(observed) ?: return@bg
                             store.log("fallback", "随机收藏：${selected.title}")
-                            startPlaylist(listOf(selected.id), "fallback", playbackRequests.next())
+                            startPlaylist(listOf(selected.id), "fallback", ticket)
                         }
                     } else {
                         val id = store.playback.fallbackId
-                        if (id.isNotBlank() && store.item(id) != null) {
-                        val ticket = playbackRequests.next()
-                        startPlaylist(listOf(id), "fallback", ticket, true)
+                        if (id.isNotBlank() && store.item(id)?.isWebPage == false) {
+                            val ticket = playbackRequests.nextIfCurrent(observed) ?: return@bg
+                            startPlaylist(listOf(id), "fallback", ticket, true)
                         }
                     }
                 }
@@ -1406,8 +1506,8 @@ class PlaybackService : Service() {
             store.trace("电视", "连接采样", if (connected) TraceStatus.INFO else TraceStatus.WARNING,
                 if (connected) "ADB 可达，媒体画面仍需电视确认" else "本次 ADB 探测失败（不代表视频已中断）",
                 "连续失败：$tvProbeFailures；进程存活：${status.alive}；系统播放状态：${status.playing}；原始状态：${status.state}；进度：${status.positionMs ?: "无"}/${status.durationMs ?: "无"}\n" +
-                    "CPU锁：${wakeLock?.isHeld}；WiFi锁：${wifiLock?.isHeld}；屏幕：${getSystemService(PowerManager::class.java).isInteractive}；电池豁免：${getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)}\n" +
-                    "单次超时不重启播放器；持续失败请检查电视电源、同一局域网、IP、调试授权。")
+                    "CPU锁：${wakeLock?.isHeld}；WiFi锁：${wifiLock?.isHeld}；屏幕：${getSystemService(PowerManager::class.java)?.isInteractive}；电池豁免：${getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName)}\n" +
+                    "单次超时不重启播放器；持续失败请检查电视电源、网络连接、IP、调试授权。")
         }
         Ctl.onStatusChanged(Ctl.proxyPort, connected, status.playing)
         if (connected != lastTvConnected || status.playing != lastTvPlaying) {
@@ -1433,6 +1533,13 @@ class PlaybackService : Service() {
                     } }
                 }
                 maybeAdvancePlaylist(status, connected)
+                val live = activeLive
+                if (live != null && live.ticket == observedGeneration && Ctl.state is PlaybackState.Playing &&
+                    !Ctl.userStopped && !store.playback.stopped) {
+                    live.recoveryReason(System.currentTimeMillis(), connected, status)?.let {
+                        recoverLive(live, it)
+                    }
+                }
             }
         }
         return connected
@@ -1441,6 +1548,7 @@ class PlaybackService : Service() {
     private fun reasonLabel(reason: String): String = when (reason) {
         "schedule" -> "节目单"
         "monitor" -> "开播抢播"
+        "recovery" -> "直播恢复"
         "fallback" -> "默认连续播放"
         else -> "手动"
     }
@@ -1471,7 +1579,7 @@ class PlaybackService : Service() {
             val due = s.hour == hh && s.minute == mm
             val runKey = dateKey + " " + s.timeText()
             if (!due || s.lastRunKey == runKey) continue
-            val ids = s.allItemIds.filter { store.item(it) != null }
+            val ids = s.allItemIds.filter { store.item(it)?.isWebPage == false }
             if (ids.isEmpty()) continue
             store.markScheduleRun(s.id, runKey)
             store.log("schedule", "到点执行：" + s.title + "（" + s.timeText() + "）")
@@ -1515,6 +1623,7 @@ class PlaybackService : Service() {
                 )
                 continue
             }
+            if (!store.monitorEnabled || store.monitors().none { it == m }) continue
             val changed = info.live != m.lastLive
             val updated = m.copy(
                 title = info.title.ifBlank { m.title },
@@ -1552,20 +1661,46 @@ class PlaybackService : Service() {
             store.trace("直播监控", "抢播", TraceStatus.INFO, "目标直播已在播放，保持当前播放", "房间：" + m.roomId)
             return
         }
-        store.log("monitor", "抢播：" + m.title)
-        // A lookup begun before a newer play/stop cannot supersede that command.
-        val ticket = playbackRequests.nextIfCurrent(observedGeneration) ?: return
-        clearPlaylist("开播监控抢播")
-        val item = store.items().firstOrNull { it.kind == ItemKind.LIVE && it.roomId == m.roomId }
-            ?: LibItem(id = "", kind = ItemKind.LIVE, title = m.title, roomId = m.roomId)
-        Ctl.bg { startItem(item, "monitor", ticket) }
+        Ctl.bg { prepareGrab(m.roomId, observedGeneration, automatic = true) }
+    }
+
+    private fun prepareGrab(room: Long, observed: Long, automatic: Boolean, attempt: Int = 1) {
+        fun permitted(): Boolean {
+            if (!playbackRequests.isCurrent(observed) || Ctl.service !== this) return false
+            if (!automatic) return true
+            val m = store.monitors().firstOrNull { it.roomId == room } ?: return false
+            return store.monitorEnabled && m.enabled && m.lastLive && m.priority > 0 &&
+                (m.allowOverride || !(Ctl.userStopped || store.playback.stopped))
+        }
+        if (!permitted()) return
+        val stream = runCatching { checkedStream(room) }.getOrElse { error ->
+            if (!permitted()) return
+            val why = if (error is IllegalStateException) error.message else error.javaClass.simpleName
+            val msg = "房间 $room 直播预检失败 $attempt/3，保持原播放（$why）"
+            store.log("monitor", msg)
+            store.trace("直播监控", "抢播预检", TraceStatus.WARNING, msg, mediaEnvironment)
+            if (attempt < 3) handler?.postDelayed({
+                Ctl.bg { prepareGrab(room, observed, automatic, attempt + 1) }
+            }, 10_000L * attempt)
+            else Ctl.say(msg)
+            return
+        }
+        synchronized(playbackCommit) {
+            if (!permitted()) return
+            val ticket = playbackRequests.nextIfCurrent(observed) ?: return
+            val title = store.monitors().firstOrNull { it.roomId == room }?.title.orEmpty()
+            val item = store.items().firstOrNull { it.kind == ItemKind.LIVE && it.roomId == room }
+                ?: LibItem("", ItemKind.LIVE, title.ifBlank { "直播间 $room" }, roomId = room)
+            store.log("monitor", "房间 $room 已验证直播流，开始切换")
+            startItem(item, "monitor", ticket, stream)
+        }
     }
 
     // ---- 通知 ----
 
     private fun createChannels() {
         if (Build.VERSION.SDK_INT < 26) return
-        val nm = getSystemService(NotificationManager::class.java)
+        val nm = getSystemService(NotificationManager::class.java) ?: return
         nm.createNotificationChannel(
             NotificationChannel(CH_PLAY, "播放服务", NotificationManager.IMPORTANCE_LOW).apply {
                 description = "代理与播放状态常驻通知"
@@ -1610,7 +1745,7 @@ class PlaybackService : Service() {
     private fun updateNotification(text: String) {
         runCatching {
             val nm = getSystemService(NotificationManager::class.java)
-            nm.notify(NOTIF_ID, buildNotification(text))
+            nm?.notify(NOTIF_ID, buildNotification(text))
         }
     }
 
@@ -1628,12 +1763,12 @@ class PlaybackService : Service() {
             .setContentIntent(open)
             .setAutoCancel(true)
             .build()
-        runCatching { nm.notify(LIVE_NOTIF_BASE + (m.roomId % 1000).toInt(), notif) }
+        runCatching { nm?.notify(LIVE_NOTIF_BASE + (m.roomId % 1000).toInt(), notif) }
     }
 
     private fun cancelLiveNotification(roomId: Long) {
         runCatching {
-            getSystemService(NotificationManager::class.java).cancel(LIVE_NOTIF_BASE + (roomId % 1000).toInt())
+            getSystemService(NotificationManager::class.java)?.cancel(LIVE_NOTIF_BASE + (roomId % 1000).toInt())
         }
     }
 }

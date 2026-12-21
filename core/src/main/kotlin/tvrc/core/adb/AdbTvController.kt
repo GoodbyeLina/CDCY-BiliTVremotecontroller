@@ -25,6 +25,7 @@ class AdbTvController(
      * 生产由 AdbMediaSessionSource(transport) 注入。
      */
     private val mediaSession: MediaSessionTextSource? = null,
+    private val onPlayerStoppedForLaunch: () -> Unit = {},
     private val resumePosition: (String) -> Long = { 0L }
 ) : TvController {
 
@@ -35,6 +36,7 @@ class AdbTvController(
         // 失败通过起播回执交给引擎处理，重试时会重新执行停止与启动。
         val stopped = stop()
         if (!stopped.ok) return Ack(false, "停止旧播放器失败：${stopped.detail}")
+        onPlayerStoppedForLaunch()
         val started = transport.startVideo(target, mpvComponent, resumePosition(target))
         if (!started.ok) return started.toAck()
         return Ack(true, "started; no global media keys")
