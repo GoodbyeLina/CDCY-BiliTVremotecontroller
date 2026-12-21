@@ -7,9 +7,9 @@ import org.json.JSONObject
 /** 播放偏好与断点独立存储，旧 library/config 无需改写。进度按 BV + CID 隔离。 */
 class PlaybackMemory(context: Context) {
     private val prefs = context.getSharedPreferences("playback", Context.MODE_PRIVATE)
-    var webVideoEndpoint: String
-        get() = prefs.getString("webVideoEndpoint", "").orEmpty()
-        set(value) { prefs.edit().putString("webVideoEndpoint", value).apply() }
+    init {
+        if (prefs.contains("webVideoEndpoint")) prefs.edit().remove("webVideoEndpoint").apply()
+    }
 
     var autoResume: Boolean
         get() = prefs.getBoolean("autoResume", true)
@@ -36,7 +36,7 @@ class PlaybackMemory(context: Context) {
     }
     fun queue(): List<LibItem> = runCatching {
         val a = JSONArray(prefs.getString("queue", "[]"))
-        (0 until a.length()).map { LibItem.fromJson(a.getJSONObject(it)) }
+        (0 until a.length()).map { LibItem.fromJson(a.getJSONObject(it)) }.filterNot { it.isWebPage }
     }.getOrDefault(emptyList())
     fun repeat(): Boolean = prefs.getBoolean("repeat", false)
     fun reason(): String = prefs.getString("reason", "manual").orEmpty()

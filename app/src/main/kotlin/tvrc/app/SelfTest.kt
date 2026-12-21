@@ -41,7 +41,7 @@ object SelfTest {
         val ipOk = ip != "127.0.0.1"
         results += Item(
             "局域网地址", true, ipOk,
-            if (ipOk) "本机 " + ip + "，电视请与手机同一 Wi-Fi" else "只拿到 127.0.0.1：先连上 Wi-Fi"
+            if (ipOk) "本机 " + ip + "，请确认电视能访问此地址" else "只拿到 127.0.0.1，请检查手机网络"
         )
 
         // 3. 代理端口
@@ -121,7 +121,7 @@ object SelfTest {
         } catch (e: Exception) {
             failure = when (e) {
                 is ConnectException -> "电视未接受连接，请确认网络 ADB 端口 ${cfg.tvPort} 已开启"
-                is NoRouteToHostException -> "无法到达电视，请检查同一局域网及路由器设备隔离"
+                is NoRouteToHostException -> "无法到达电视，请检查电视地址及网络连通性"
                 is SocketTimeoutException -> "连接电视超时，请检查 IP、网络 ADB 端口及设备隔离"
                 else -> e.message ?: e.javaClass.simpleName
             }

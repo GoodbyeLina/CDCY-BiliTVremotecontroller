@@ -43,7 +43,12 @@ data class LibItem(
     val isCollection: Boolean
         get() = kind == ItemKind.SERIES || episodes.size > 1 || bvids.size > 1
 
-    fun playableItems(): List<LibItem> = if (episodes.isNotEmpty()) episodes.map { part ->
+    // 旧版保存的网页保留在内容库中，不能当作媒体文件播放。
+    val isWebPage: Boolean
+        get() = kind == ItemKind.VIDEO && bvid == null && id.startsWith("web-") &&
+            WebVideo.directMedia(sourceUrl) == null
+
+    fun playableItems(): List<LibItem> = if (isWebPage) emptyList() else if (episodes.isNotEmpty()) episodes.map { part ->
         part.copy(id = id + "::" + part.bvid + (part.cid?.let { ":" + it } ?: ""), title = title + " · " + part.title)
     } else if (kind == ItemKind.SERIES) bvids.mapIndexed { index, bv ->
         copy(id = id + "::" + bv, kind = ItemKind.VIDEO, bvid = bv, bvids = emptyList(), title = title + " · " + (index + 1))
@@ -89,7 +94,9 @@ data class LibItem(
             id = o.optString("id"),
             kind = runCatching { ItemKind.valueOf(o.optString("kind", "VIDEO")) }.getOrDefault(ItemKind.VIDEO),
             title = o.optString("title"),
-            subtitle = o.optString("subtitle"),
+            subtitle = if (o.optString("id").startsWith("web-")) {
+                if (WebVideo.directMedia(o.optString("sourceUrl")) == null) "网页链接，暂不支持播放" else "视频直链"
+            } else o.optString("subtitle"),
             bvid = o.optString("bvid").ifBlank { null },
             bvids = o.optJSONArray("bvids")?.let { a -> (0 until a.length()).map { a.optString(it) } } ?: emptyList(),
             roomId = o.optLong("roomId").takeIf { it > 0 },
@@ -116,7 +123,7 @@ data class ScheduleItem(
     val title: String,
     val hour: Int,
     val minute: Int,
-    val days: Set<Int>,          // 1=周一 .. 7=周日；空集 = 每天
+    val days: Set<Int>,          // 1=周一 .. 7=周日；空集 = 仅一次
     val wake: Boolean = true,
     val enabled: Boolean = true,
     val lastRunKey: String = "", // "2026-11-20 20:30"，防同分钟重复执行
@@ -128,7 +135,7 @@ data class ScheduleItem(
 
     fun timeText(): String = "%02d:%02d".format(hour, minute)
 
-    fun daysText(): String = if (days.isEmpty()) "每天" else
+    fun daysText(): String = if (days.isEmpty()) "仅一次" else if (days.size == 7) "每天" else
         days.sorted().joinToString(" ") { d -> listOf("一", "二", "三", "四", "五", "六", "日")[d - 1] }
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -138,6 +145,7 @@ data class ScheduleItem(
         put("hour", hour)
         put("minute", minute)
         put("days", JSONArray(days.sorted()))
+        put("once", days.isEmpty())
         put("wake", wake)
         put("enabled", enabled)
         put("lastRunKey", lastRunKey)
@@ -151,7 +159,10 @@ data class ScheduleItem(
             title = o.optString("title"),
             hour = o.optInt("hour"),
             minute = o.optInt("minute"),
-            days = o.optJSONArray("days")?.let { a -> (0 until a.length()).map { a.optInt(it) }.toSet() } ?: emptySet(),
+            // 旧版没有 once 标记，空星期列表表示每天。
+            days = o.optJSONArray("days")?.let { a ->
+                (0 until a.length()).map { a.optInt(it) }.filter { it in 1..7 }.toSet()
+            }.orEmpty().ifEmpty { if (o.optBoolean("once", false)) emptySet() else (1..7).toSet() },
             wake = o.optBoolean("wake", true),
             enabled = o.optBoolean("enabled", true),
             lastRunKey = o.optString("lastRunKey"),
@@ -482,6 +493,7 @@ class Store(context: Context) {
         val previous = schedules[idx]
         val changedTime = previous.hour != updated.hour || previous.minute != updated.minute || previous.days != updated.days
         schedules[idx] = updated.copy(
+            enabled = previous.enabled,
             itemId = updated.allItemIds.firstOrNull().orEmpty(),
             itemIds = updated.allItemIds,
             lastRunKey = if (changedTime) "" else previous.lastRunKey
@@ -493,7 +505,8 @@ class Store(context: Context) {
     fun markScheduleRun(id: String, runKey: String) {
         val idx = schedules.indexOfFirst { it.id == id }
         if (idx >= 0) {
-            schedules[idx] = schedules[idx].copy(lastRunKey = runKey)
+            val current = schedules[idx]
+            schedules[idx] = current.copy(lastRunKey = runKey, enabled = current.enabled && current.days.isNotEmpty())
             persist()
         }
     }

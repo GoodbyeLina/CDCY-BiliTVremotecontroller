@@ -103,12 +103,14 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        Ctl.activityVisible = true
         Ctl.onChange(refreshCb)
         runCatching { PlaybackService.ensureRunning(this) }
         render()
     }
 
     override fun onStop() {
+        Ctl.activityVisible = false
         Ctl.offChange(refreshCb)
         super.onStop()
     }
@@ -395,7 +397,7 @@ class MainActivity : Activity() {
         val c = card()
         c.addView(label("导入内容", 15f, T.TEXT, true))
         c.addView(vpad(4))
-        c.addView(label("支持视频直链、抖音/爱奇艺/YouTube 分享链接，以及 B 站直播、分 P、合集和收藏夹。可粘贴分享文案、多行链接或从 txt 导入。", 11f, T.DIM))
+        c.addView(label("支持视频直链、B 站视频、直播、分 P、合集和收藏夹。可粘贴分享文案、多行链接或从 txt 导入。", 11f, T.DIM))
         c.addView(vpad(8))
         val input = EditText(this).apply {
             hint = "粘贴分享文案或网址"
@@ -510,9 +512,11 @@ class MainActivity : Activity() {
         }
         c.addView(vpad(8))
         val actions = row()
-        actions.addView(button("播放", true) {
-            if (WebVideo.site(item.sourceUrl) != null && store.playback.webVideoEndpoint.isBlank()) {
-                toast("请在设备页设置电脑解析服务后播放")
+        actions.addView(button(if (item.isWebPage) "复制链接" else "播放", true) {
+            if (item.isWebPage) {
+                (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+                    .setPrimaryClip(android.content.ClipData.newPlainText(item.title, item.sourceUrl))
+                toast("已复制网页链接")
             } else {
                 PlaybackService.playItem(this, item.id)
                 toast("正在拉起：" + item.title)
@@ -559,13 +563,9 @@ class MainActivity : Activity() {
     }
 
     private fun playImported(items: List<LibItem>) {
-        val ready = if (store.playback.webVideoEndpoint.isBlank()) {
-            items.filter { WebVideo.site(it.sourceUrl) == null }
-        } else items
-        if (ready.size != items.size) {
-            toast("链接已保存。请在设备页设置电脑解析服务后播放")
-        }
-        if (ready.isNotEmpty()) PlaybackService.playPlaylist(this, ready.map { it.id }, "manual")
+        val ready = items.filterNot { it.isWebPage }
+        if (ready.size == 1) PlaybackService.playItem(this, ready.single().id)
+        else if (ready.isNotEmpty()) PlaybackService.playPlaylist(this, ready.map { it.id }, "manual")
     }
 
     private fun doImport(raw: String, onImported: ((List<LibItem>) -> Unit)? = null) {
@@ -585,8 +585,7 @@ class MainActivity : Activity() {
                 SourceExpander(UrlConnectionRedirectFollower()),
                 RealBiliLiveApi(UrlConnectionHttpText()),
                 RealBiliArchiveApi(UrlConnectionHttpText()),
-                ViewInfoApi(UrlConnectionHttpText()),
-                webVideoEndpoint = store.playback.webVideoEndpoint
+                ViewInfoApi(UrlConnectionHttpText())
             )
             val saved = mutableListOf<LibItem>()
             val notes = mutableListOf<String>()
@@ -690,9 +689,13 @@ class MainActivity : Activity() {
                 (if (ids.size > 1) " · " + ids.size + " 个内容" else ""),
             11f, T.DIM
         ))
-        r.addView(col)
-        r.addView(android.widget.Space(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
+        // 先给开关留出宽度，长标题和重复设置只占剩余空间。
+        r.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        r.addView(hpad(8))
         val sw = Switch(this).apply {
+            minWidth = dp(48)
+            minHeight = dp(48)
+            contentDescription = "启用节目单 ${s.timeText()} ${s.title}"
             isChecked = s.enabled
             setOnCheckedChangeListener { _, v -> store.setScheduleEnabled(s.id, v); render() }
         }
@@ -729,9 +732,14 @@ class MainActivity : Activity() {
         actions.addView(button("修改节目单", false) { editScheduleDialog(s) })
         actions.addView(hpad(8))
         actions.addView(button("立即执行", false) {
-            if (ids.size > 1) PlaybackService.playPlaylist(this, ids, "schedule")
-            else ids.firstOrNull()?.let { PlaybackService.playItem(this, it, "schedule") }
-            toast("已触发：" + s.title)
+            val ready = ids.filter { store.item(it)?.isWebPage == false }
+            if (ready.isEmpty()) {
+                toast("节目单中没有可播放的内容")
+            } else {
+                if (ready.size > 1) PlaybackService.playPlaylist(this, ready, "schedule")
+                else PlaybackService.playItem(this, ready.single(), "schedule")
+                toast("已触发：" + s.title)
+            }
         })
         actions.addView(hpad(8))
         actions.addView(button("删除", false) {
@@ -789,7 +797,7 @@ class MainActivity : Activity() {
             list.removeAllViews()
             list.addView(button("关闭空闲播放", false) { select() })
             list.addView(button("随机播放收藏的视频", false) { select(random = true) })
-            store.items().filter { (it.kind == ItemKind.VIDEO || it.isCollection) &&
+            store.items().filter { !it.isWebPage && (it.kind == ItemKind.VIDEO || it.isCollection) &&
                 (it.title.contains(query, ignoreCase = true) || it.subtitle.contains(query, ignoreCase = true)) }
                 .forEach { item -> list.addView(button(item.title, false) { select(item.id) }) }
         }
@@ -907,7 +915,7 @@ class MainActivity : Activity() {
         allowImport: Boolean = false,
         onPick: (List<LibItem>) -> Unit
     ) {
-        val roots = store.items()
+        val roots = store.items().filterNot { it.isWebPage }
         val playable = roots.flatMap { if (it.isCollection) it.playableItems() else listOf(it) }
         if (playable.isEmpty() && !allowImport) {
             toast("先去内容库导入内容")
@@ -966,7 +974,7 @@ class MainActivity : Activity() {
             list.removeAllViews()
             collectionChecks.clear()
             picked.retainAll(store.items().flatMap { it.playableItems() }.map { it.id }.toSet())
-            store.items().forEach { root ->
+            store.items().filterNot { it.isWebPage }.forEach { root ->
                 if (root.isCollection) {
                     val header = row()
                     val group = root.playableItems()
@@ -1047,25 +1055,38 @@ class MainActivity : Activity() {
         box.addView(timeBtn)
 
         box.addView(vpad(10))
-        box.addView(label("重复（不选=每天）", 12f, T.DIM))
+        box.addView(label("重复（不选只播一次，执行后自动关闭）", 12f, T.DIM))
         val daysRow = row()
         val dayNames = listOf("一", "二", "三", "四", "五", "六", "日")
         val picked = existing?.days?.toMutableSet() ?: mutableSetOf()
-        dayNames.forEachIndexed { idx, name ->
-            val d = idx + 1
-            val dayChip = chip(name, d in picked) { }
-            if (d in picked) {
-                dayChip.background = rounded(T.ACCENT, 20)
-                dayChip.setTextColor(0xFF141414.toInt())
+        val daily = chip("每天", picked.size == 7) { }
+        box.addView(daily)
+        val buttons = dayNames.mapIndexed { idx, name ->
+            chip(name, idx + 1 in picked) { }.also { button ->
+                button.setPadding(0, dp(6), 0, dp(6))
+                daysRow.addView(button, LinearLayout.LayoutParams(0, -2, 1f))
+                if (idx < 6) daysRow.addView(hpad(4))
             }
-            dayChip.setOnClickListener {
-                if (!picked.add(d)) picked.remove(d)
-                dayChip.background = if (d in picked) rounded(T.ACCENT, 20) else rounded(T.CARD_HI, 20, 1, T.LINE)
-                dayChip.setTextColor(if (d in picked) 0xFF141414.toInt() else T.DIM)
-            }
-            daysRow.addView(dayChip)
-            daysRow.addView(hpad(4))
         }
+        fun refreshDays() {
+            (buttons + daily).forEachIndexed { idx, button ->
+                val active = if (button === daily) picked.size == 7 else idx + 1 in picked
+                button.isSelected = active
+                button.background = if (active) rounded(T.ACCENT, 20) else rounded(T.CARD_HI, 20, 1, T.LINE)
+                button.setTextColor(if (active) 0xFF141414.toInt() else T.DIM)
+            }
+        }
+        daily.setOnClickListener {
+            if (picked.size == 7) picked.clear() else picked.addAll(1..7)
+            refreshDays()
+        }
+        buttons.forEachIndexed { idx, button ->
+            button.setOnClickListener {
+                if (!picked.add(idx + 1)) picked.remove(idx + 1)
+                refreshDays()
+            }
+        }
+        refreshDays()
         box.addView(daysRow)
 
         box.addView(vpad(10))
@@ -1292,23 +1313,6 @@ class MainActivity : Activity() {
         }
         content.addView(t)
 
-        content.addView(section("抖音 / 爱奇艺 / YouTube"))
-        content.addView(button("设置电脑解析服务", false) {
-            val input = EditText(this).apply {
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-                setSingleLine()
-                setText(store.playback.webVideoEndpoint)
-            }
-            AlertDialog.Builder(this).setTitle("粘贴电脑解析服务地址").setView(input)
-                .setNegativeButton("取消", null)
-                .setPositiveButton("保存") { _, _ ->
-                    val endpoint = input.text.toString().trim()
-                    if (endpoint.isEmpty() || runCatching { WebVideo.target(endpoint, "https://youtu.be/example") }.isSuccess) {
-                        store.playback.webVideoEndpoint = endpoint
-                        toast("已保存")
-                    } else toast("请粘贴电脑解析服务输出的完整地址")
-                }.show()
-        })
         content.addView(section("后台运行权限"))
         val power = getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
         val exempt = power.isIgnoringBatteryOptimizations(packageName)
@@ -1609,12 +1613,7 @@ class MainActivity : Activity() {
         sb.append("SDK：").append(Build.VERSION.SDK_INT).append("\n")
         sb.append("本机 IP：").append(LanAddress.localIpv4()).append("\n")
         sb.append("代理端口：").append(Ctl.proxyPort).append("\n")
-        sb.append("构建标识：alpha.13-field-20261212-usb-schedule-import\n")
-        sb.append("电脑解析服务配置：").append(
-            if (store.playback.webVideoEndpoint.isBlank()) "未配置"
-            else if (runCatching { WebVideo.target(store.playback.webVideoEndpoint, "https://youtu.be/example") }.isSuccess)
-                "地址格式有效（连通性未验证）" else "地址格式无效"
-        ).append("\n")
+        sb.append("构建标识：alpha.13-live-recovery-v2\n")
         runCatching {
             val cm = getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
             val network = cm.activeNetwork
